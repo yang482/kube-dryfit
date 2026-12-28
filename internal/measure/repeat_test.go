@@ -19,6 +19,10 @@ func TestReportStats(t *testing.T) {
 	exited := StartupResult{Outcome: Exited, ExitCode: 1}
 	suspect := StartupResult{Outcome: Ready, ReadyAfter: 2 * time.Second, HostElapsed: time.Second}
 
+	wrongCPU, wrongMemory := ready(8*time.Second), ready(8*time.Second)
+	wrongCPU.CPUUnconfirmed = true
+	wrongMemory.MemoryUnconfirmed = true
+
 	tests := []struct {
 		name       string
 		runs       []StartupResult
@@ -41,6 +45,15 @@ func TestReportStats(t *testing.T) {
 			name: "clock suspect", runs: []StartupResult{ready(500 * ms), suspect},
 			want: Stats{Samples: 1, Min: 500 * ms, Median: 500 * ms, Max: 500 * ms},
 		},
+		{
+			name: "cpu mismatch", runs: []StartupResult{ready(37 * time.Second), wrongCPU, ready(39 * time.Second)},
+			want: Stats{Samples: 2, Min: 37 * time.Second, Median: 38 * time.Second, Max: 39 * time.Second},
+		},
+		{
+			name: "memory mismatch", runs: []StartupResult{wrongMemory, ready(9 * time.Second)},
+			want: Stats{Samples: 1, Min: 9 * time.Second, Median: 9 * time.Second, Max: 9 * time.Second},
+		},
+		{name: "only limit mismatch", runs: []StartupResult{wrongCPU, wrongMemory}},
 		{name: "only clock suspect", runs: []StartupResult{suspect}},
 	}
 

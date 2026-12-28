@@ -22,7 +22,7 @@ const ownedContainer = `{"id":"full-id","name":"/kube-dryfit-abc123",` +
 
 func TestCreateArguments(t *testing.T) {
 	var got []string
-	client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+	client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
 		got = args
 		return "full-id", nil
 	}}
@@ -44,7 +44,7 @@ func TestCreateArguments(t *testing.T) {
 
 func TestCreateEnvironmentArguments(t *testing.T) {
 	var got []string
-	client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+	client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
 		got = args
 		return "full-id", nil
 	}}
@@ -74,7 +74,7 @@ func TestCheckNetwork(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+			client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
 				switch args[0] {
 				case "context":
 					return "unix:///var/run/docker.sock", nil
@@ -120,7 +120,7 @@ func TestEnvFileHidesDockerOutput(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+				client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
 					if args[0] == "create" {
 						return "full-id", tt.createErr
 					}
@@ -195,7 +195,7 @@ func TestCreateUncertain(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := &Client{run: func(context.Context, ...string) (string, error) { return "", tt.err }}
+			client := &Client{run: func(context.Context, string, ...string) (string, error) { return "", tt.err }}
 			_, err := client.Create(t.Context(), measure.Spec{Run: testRun, Image: "api:local", Port: 8080})
 			if err == nil {
 				t.Fatal("Create() error = nil, want an error")
@@ -211,7 +211,7 @@ func TestRunDockerNotStarted(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	// 이미 취소됐으므로 docker가 설치돼 있어도 실행하지 않는다.
-	_, err := runDocker(ctx, "version")
+	_, err := runDocker(ctx, "", "version")
 	var commandErr *commandError
 	if !errors.As(err, &commandErr) || !commandErr.notStarted {
 		t.Errorf("runDocker() error = %v, want a command that was not started", err)
@@ -259,7 +259,7 @@ func TestUnsupportedEndpointStopsBeforeCreate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var commands []string
-			client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+			client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
 				commands = append(commands, strings.Join(args[:2], " "))
 				return tt.host, tt.err
 			}}
@@ -279,11 +279,74 @@ func TestUnsupportedEndpointStopsBeforeCreate(t *testing.T) {
 	}
 }
 
+// 측정 도중 docker의 기본 컨텍스트가 바뀌어도 생성과 정리에 처음 확인한 주소만 써야 한다.
+func TestEndpointIsPinned(t *testing.T) {
+	const (
+		first  = "unix:///var/run/first.sock"
+		second = "unix:///var/run/second.sock"
+	)
+	stopped := strings.Replace(ownedContainer, `"running":true`, `"running":false`, 1)
+	tests := []struct {
+		name        string
+		disconnect  bool
+		wantRuns    int
+		wantCleanup bool
+	}{
+		{name: "context changed", wantRuns: 2},
+		{name: "daemon disconnected", disconnect: true, wantCleanup: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				current, connected := first, true
+				daemon := &fakeDaemon{}
+				client := &Client{run: func(ctx context.Context, host string, args ...string) (string, error) {
+					if args[0] == "context" {
+						return current, nil
+					}
+					if host != first {
+						t.Errorf("docker %s used host %q, want %q", args[0], host, first)
+					}
+					if !connected {
+						return "", errors.New("connection failed")
+					}
+					switch args[0] {
+					case "version", "image":
+						return "sha256:image", nil
+					case "create":
+						current, connected = second, !tt.disconnect
+						name := args[slices.Index(args, "--name")+1]
+						daemon.removed = nil
+						daemon.container = strings.ReplaceAll(stopped, "abc123", strings.TrimPrefix(name, "kube-dryfit-"))
+						return "full-id", nil
+					case "start":
+						return "", nil
+					default:
+						return daemon.run(ctx, host, args...)
+					}
+				}}
+
+				report, err := measure.Repeat(t.Context(), client, measure.Config{
+					Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second,
+				}, 2, func(int, measure.StartupResult) {})
+				if len(report.Runs) != tt.wantRuns {
+					t.Errorf("completed runs = %d, want %d (error: %v)", len(report.Runs), tt.wantRuns, err)
+				}
+				var cleanupErr *measure.CleanupError
+				if got := errors.As(err, &cleanupErr); got != tt.wantCleanup {
+					t.Errorf("Repeat() error = %v, want cleanup error %v", err, tt.wantCleanup)
+				}
+			})
+		})
+	}
+}
+
 func TestCommandTimeout(t *testing.T) {
 	const longWait = 3 * commandTimeout
 	// unresponsive는 앞의 명령에는 답하고 지정한 명령에만 응답하지 않는다.
 	unresponsive := func(command string) *Client {
-		return &Client{run: func(ctx context.Context, args ...string) (string, error) {
+		return &Client{run: func(ctx context.Context, _ string, args ...string) (string, error) {
 			if !strings.HasPrefix(strings.Join(args, " "), command) {
 				return "unix:///var/run/docker.sock", nil
 			}
@@ -363,7 +426,7 @@ func TestInspect(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := &Client{run: func(context.Context, ...string) (string, error) { return tt.output, nil }}
+			client := &Client{run: func(context.Context, string, ...string) (string, error) { return tt.output, nil }}
 			got, err := client.Inspect(t.Context(), "full-id", 8080)
 			if err != nil {
 				t.Fatalf("Inspect() error = %v", err)
@@ -383,7 +446,7 @@ type fakeDaemon struct {
 	removed     []string
 }
 
-func (d *fakeDaemon) run(_ context.Context, args ...string) (string, error) {
+func (d *fakeDaemon) run(_ context.Context, _ string, args ...string) (string, error) {
 	switch command := strings.Join(args[:2], " "); command {
 	case "container ls":
 		if d.container == "" || len(d.removed) > 0 || time.Now().Before(d.appearsAt) {
@@ -435,6 +498,10 @@ func TestRemove(t *testing.T) {
 		{
 			name: "retry", container: ownedContainer, removeFails: 2,
 			wantRemoved: true, wantElapsed: 2 * removeInterval,
+		},
+		{
+			name: "keeps failing", container: ownedContainer, removeFails: 1000,
+			wantErr: true, wantElapsed: timeout,
 		},
 		{
 			name: "created late", container: ownedContainer, appearsAfter: time.Second, uncertain: true,
@@ -500,9 +567,9 @@ func TestPreserve(t *testing.T) {
 				defer cancel()
 				daemon := &fakeDaemon{container: tt.container}
 				stops := 0
-				client := &Client{run: func(ctx context.Context, args ...string) (string, error) {
+				client := &Client{run: func(ctx context.Context, _ string, args ...string) (string, error) {
 					if args[0] != "stop" {
-						return daemon.run(ctx, args...)
+						return daemon.run(ctx, "", args...)
 					}
 					if want := []string{"stop", "-t", "10", "full-id"}; !slices.Equal(args, want) {
 						t.Errorf("docker arguments = %q, want %q", args, want)
@@ -556,7 +623,7 @@ func TestStartupRemovesContainerCreatedLate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				daemon := &fakeDaemon{}
-				client := &Client{run: func(ctx context.Context, args ...string) (string, error) {
+				client := &Client{run: func(ctx context.Context, _ string, args ...string) (string, error) {
 					switch args[0] {
 					case "context":
 						return "unix:///var/run/docker.sock", nil
@@ -574,7 +641,7 @@ func TestStartupRemovesContainerCreatedLate(t *testing.T) {
 						}
 						return "", &commandError{command: "create", stderr: tt.stderr, err: errors.New("exit status 1")}
 					default:
-						return daemon.run(ctx, args...)
+						return daemon.run(ctx, "", args...)
 					}
 				}}
 

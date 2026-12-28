@@ -106,6 +106,8 @@ func TestParseArgsHelp(t *testing.T) {
 
 func TestExitCode(t *testing.T) {
 	ready := readyResult(time.Second)
+	wrongMemory := ready
+	wrongMemory.MemoryUnconfirmed = true
 	exited := measure.StartupResult{Outcome: measure.Exited, ExitCode: 1}
 	suspect := measure.StartupResult{Outcome: measure.Ready, ReadyAfter: -time.Second, HostElapsed: time.Second}
 	cleanupErr := &measure.CleanupError{Container: "kube-dryfit-test", Err: errors.New("remove failed")}
@@ -120,6 +122,8 @@ func TestExitCode(t *testing.T) {
 		{name: "some exited", runs: []measure.StartupResult{ready, exited, ready}, want: exitNotReady},
 		{name: "timed out", runs: []measure.StartupResult{{Outcome: measure.TimedOut}}, want: exitNotReady},
 		{name: "some clocks suspect", runs: []measure.StartupResult{ready, suspect}, want: exitOK},
+		{name: "some limits mismatched", runs: []measure.StartupResult{ready, wrongMemory}, want: exitOK},
+		{name: "all limits mismatched", runs: []measure.StartupResult{wrongMemory}, want: exitNotReady},
 		{name: "all clocks suspect", runs: []measure.StartupResult{suspect}, want: exitNotReady},
 		{name: "runtime error", runs: []measure.StartupResult{ready}, err: errors.New("connection failed"), want: exitError},
 		{name: "interrupted", runs: []measure.StartupResult{exited}, err: context.Canceled, interrupted: true, want: exitInterrupted},
@@ -271,6 +275,8 @@ func TestDescribe(t *testing.T) {
 }
 
 func TestPrintSummary(t *testing.T) {
+	wrongCPU := readyResult(500 * time.Millisecond)
+	wrongCPU.CPUUnconfirmed = true
 	tests := []struct {
 		name   string
 		report measure.Report
@@ -286,6 +292,16 @@ func TestPrintSummary(t *testing.T) {
 				"runs: 5 requested, 3 completed, 2 ready, 1 failed\n" +
 				"startup time: min 8.20s, median 8.35s, max 8.50s (samples: 2)\n" +
 				"check the port, path, and dependent services\n",
+		},
+		{
+			name: "limit mismatch",
+			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 2, Runs: []measure.StartupResult{
+				readyResult(time.Second), wrongCPU,
+			}},
+			want: "image: api:local (sha256:abc)\nrequested limits: cpu not specified, memory not specified\n" +
+				"runs: 2 requested, 2 completed, 2 ready, 0 failed\n" +
+				"excluded from statistics: 1 ready runs with unreliable conditions\n" +
+				"startup time: min 1.00s, median 1.00s, max 1.00s (samples: 1)\n",
 		},
 		{
 			name:   "no runs",

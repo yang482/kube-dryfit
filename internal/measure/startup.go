@@ -127,6 +127,11 @@ func (r StartupResult) ClockSuspect() bool {
 	return r.Outcome == Ready && (r.ReadyAfter < 0 || r.ReadyAfter > r.HostElapsed)
 }
 
+// usable은 요청한 조건에서 잰 믿을 수 있는 준비 시간인지 알려준다.
+func (r StartupResult) usable() bool {
+	return r.Outcome == Ready && !r.ClockSuspect() && !r.CPUUnconfirmed && !r.MemoryUnconfirmed
+}
+
 // CleanupError는 컨테이너가 남아 있을 수 있음을 뜻한다.
 type CleanupError struct {
 	Container string

@@ -16,7 +16,15 @@ import (
 	"github.com/yang482/kube-dryfit/internal/measure"
 )
 
-const integrationTimeout = 60 * time.Second
+const (
+	integrationTimeout        = 60 * time.Second
+	integrationCleanupTimeout = 10 * time.Second
+)
+
+// cleanupContext는 테스트의 취소와 무관하게 정리할 수 있는 기한을 둔다.
+func cleanupContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), integrationCleanupTimeout)
+}
 
 // buildSample은 샘플 앱에 환경 변수를 넣은 테스트용 이미지를 만들고, 끝나면 만든 태그만 지운다.
 // golang 이미지가 로컬에 없으면 docker build가 내려받는다.
@@ -66,7 +74,9 @@ func (r *recorder) Start(ctx context.Context, id string) error {
 
 func (r *recorder) assertRemoved(t *testing.T) {
 	t.Helper()
-	output, err := r.Client.run(context.Background(), "container", "ls", "--all", "--quiet",
+	ctx, cancel := cleanupContext()
+	defer cancel()
+	output, err := r.Client.run(ctx, r.Client.host, "container", "ls", "--all", "--quiet",
 		"--filter", "label="+labelRunID+"="+r.run.ID)
 	if err != nil {
 		t.Fatalf("list containers: %v", err)
@@ -181,17 +191,34 @@ func TestIntegrationEndpointMatchesConnection(t *testing.T) {
 	t.Setenv("DOCKER_HOST", fromHost)
 
 	client := New()
-	inspected, err := client.run(t.Context(), "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	inspected, err := client.run(t.Context(), "", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
 	if err != nil {
 		t.Fatalf("inspect context: %v", err)
 	}
 	if inspected != fromContext && inspected != fromHost {
 		t.Fatalf("inspected endpoint = %q, want one of the test endpoints", inspected)
 	}
-	_, err = client.run(t.Context(), "version", "--format", "{{.Server.Version}}")
+	_, err = client.run(t.Context(), "", "version", "--format", "{{.Server.Version}}")
 	if err == nil || !strings.Contains(err.Error(), inspected) {
 		t.Errorf("docker version error = %v, want a failed connection to %s", err, inspected)
 	}
+}
+
+// 연결 주소를 확인한 뒤 환경 변수가 바뀌어도 처음 확인한 데몬을 써야 한다.
+func TestIntegrationEndpointIsPinned(t *testing.T) {
+	image := buildSample(t, "SAMPLE_MODE=ready")
+	runtime := &recorder{Client: New()}
+	report, err := measure.Repeat(t.Context(), runtime, measure.Config{
+		Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second,
+	}, 2, func(number int, _ measure.StartupResult) {
+		if number == 1 {
+			t.Setenv("DOCKER_HOST", "unix:///nonexistent/other.sock")
+		}
+	})
+	if err != nil || report.Ready() != 2 {
+		t.Errorf("Repeat() = %+v, %v, want two ready runs", report, err)
+	}
+	runtime.assertRemoved(t)
 }
 
 func TestIntegrationRenamedContainerIsReported(t *testing.T) {
@@ -207,18 +234,20 @@ func TestIntegrationRenamedContainerIsReported(t *testing.T) {
 		t.Fatalf("Create() error = %v", err)
 	}
 	t.Cleanup(func() {
-		if _, err := client.run(context.Background(), "rm", "-f", "-v", container); err != nil {
-			t.Errorf("remove renamed container: %v", err)
+		ctx, cancel := cleanupContext()
+		defer cancel()
+		if _, err := client.run(ctx, "", "rm", "-f", "-v", container); err != nil {
+			t.Errorf("remove renamed container %s: %v", container, err)
 		}
 	})
-	if _, err := client.run(ctx, "rename", container, run.Name+"-renamed"); err != nil {
+	if _, err := client.run(ctx, "", "rename", container, run.Name+"-renamed"); err != nil {
 		t.Fatalf("rename container: %v", err)
 	}
 
 	if err := client.Remove(ctx, run, false); !errors.Is(err, errRenamed) {
 		t.Errorf("Remove() error = %v, want %v", err, errRenamed)
 	}
-	if _, err := client.run(ctx, "container", "inspect", "--format", "{{.Id}}", container); err != nil {
+	if _, err := client.run(ctx, "", "container", "inspect", "--format", "{{.Id}}", container); err != nil {
 		t.Errorf("renamed container was removed: %v", err)
 	}
 }
@@ -283,7 +312,7 @@ func TestIntegrationNetwork(t *testing.T) {
 	attached := ""
 	runtime := &recorder{Client: New()}
 	runtime.started = func() {
-		attached, _ = runtime.Client.run(t.Context(), "container", "inspect",
+		attached, _ = runtime.Client.run(t.Context(), "", "container", "inspect",
 			"--format", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}", runtime.run.Name)
 	}
 	report, err := measure.Repeat(t.Context(), runtime, cfg, 1, func(int, measure.StartupResult) {})
@@ -321,8 +350,10 @@ func TestIntegrationKeepFailed(t *testing.T) {
 			image := buildSample(t, tt.env)
 			runtime := &recorder{Client: New()}
 			t.Cleanup(func() {
-				if err := runtime.Remove(context.Background(), runtime.run, false); err != nil {
-					t.Errorf("remove kept container: %v", err)
+				ctx, cancel := cleanupContext()
+				defer cancel()
+				if err := runtime.Remove(ctx, runtime.run, false); err != nil {
+					t.Errorf("remove kept container %s: %v", runtime.run.Name, err)
 				}
 			})
 
@@ -441,13 +472,15 @@ func TestIntegrationNameConflictKeepsOtherContainer(t *testing.T) {
 	id := fmt.Sprintf("conflict-%d", time.Now().UnixNano())
 	run := measure.Run{ID: id, Name: "kube-dryfit-" + id}
 
-	other, err := client.run(ctx, "create", "--pull", "never", "--name", run.Name, image)
+	other, err := client.run(ctx, "", "create", "--pull", "never", "--name", run.Name, image)
 	if err != nil {
 		t.Fatalf("create other container: %v", err)
 	}
 	t.Cleanup(func() {
-		if _, err := client.run(context.Background(), "rm", "-f", "-v", other); err != nil {
-			t.Errorf("remove other container: %v", err)
+		ctx, cancel := cleanupContext()
+		defer cancel()
+		if _, err := client.run(ctx, "", "rm", "-f", "-v", other); err != nil {
+			t.Errorf("remove other container %s: %v", other, err)
 		}
 	})
 
@@ -458,7 +491,7 @@ func TestIntegrationNameConflictKeepsOtherContainer(t *testing.T) {
 	if err := client.Remove(ctx, run, false); err != nil {
 		t.Errorf("Remove() error = %v", err)
 	}
-	if _, err := client.run(ctx, "container", "inspect", "--format", "{{.Id}}", other); err != nil {
+	if _, err := client.run(ctx, "", "container", "inspect", "--format", "{{.Id}}", other); err != nil {
 		t.Errorf("other container was removed: %v", err)
 	}
 }

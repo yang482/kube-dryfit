@@ -58,13 +58,13 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 	report, err := measure.Repeat(ctx, runtime, opts.config, opts.runs, func(number int, result measure.StartupResult) {
 		fmt.Fprintf(stdout, "run %d/%d: %s\n", number, opts.runs, describe(result))
 		if result.ClockSuspect() {
-			fmt.Fprintf(stderr, "warning: run %d is excluded from statistics; container and host clocks may differ\n", number)
+			fmt.Fprintf(stderr, "warning: run %d: container and host clocks may differ; not used in statistics\n", number)
 		}
 		if result.CPUUnconfirmed {
-			fmt.Fprintf(stderr, "warning: run %d: docker settings do not match the requested cpu limit\n", number)
+			fmt.Fprintf(stderr, "warning: run %d: docker settings do not match the requested cpu limit; not used in statistics\n", number)
 		}
 		if result.MemoryUnconfirmed {
-			fmt.Fprintf(stderr, "warning: run %d: docker settings do not match the requested memory limit without swap\n", number)
+			fmt.Fprintf(stderr, "warning: run %d: docker settings do not match the requested memory limit without swap; not used in statistics\n", number)
 		}
 	})
 	printSummary(stdout, report)
@@ -240,7 +240,11 @@ func printSummary(w io.Writer, report measure.Report) {
 	fmt.Fprintf(w, "requested limits: cpu %s, memory %s\n", formatCPU(report.Limits.MilliCPU), formatMemory(report.Limits.MemoryBytes))
 	fmt.Fprintf(w, "runs: %d requested, %d completed, %d ready, %d failed\n",
 		report.Requested, len(report.Runs), report.Ready(), report.Failed())
-	if stats, ok := report.Stats(); ok {
+	stats, ok := report.Stats()
+	if excluded := report.Ready() - stats.Samples; excluded > 0 {
+		fmt.Fprintf(w, "excluded from statistics: %d ready runs with unreliable conditions\n", excluded)
+	}
+	if ok {
 		fmt.Fprintf(w, "startup time: min %s, median %s, max %s (samples: %d)\n",
 			seconds(stats.Min), seconds(stats.Median), seconds(stats.Max), stats.Samples)
 	} else {

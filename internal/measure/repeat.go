@@ -80,12 +80,12 @@ func (r Report) KeptID() string {
 	return r.Runs[len(r.Runs)-1].KeptID
 }
 
-// Stats는 준비된 회차의 ReadyAfter로 통계를 낸다. 시계 오차가 의심되는 회차는 제외한다.
+// Stats는 준비된 회차의 ReadyAfter로 통계를 낸다. 시계 오차가 의심되거나 자원 제한이 요청과 다른 회차는 제외한다.
 // 쓸 수 있는 표본이 없으면 false를 반환한다.
 func (r Report) Stats() (Stats, bool) {
 	var samples []time.Duration
 	for _, run := range r.Runs {
-		if run.Outcome == Ready && !run.ClockSuspect() {
+		if run.usable() {
 			samples = append(samples, run.ReadyAfter)
 		}
 	}

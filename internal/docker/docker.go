@@ -40,7 +40,10 @@ const (
 
 // Client는 docker 명령을 실행하는 measure.Runtime 구현이다.
 type Client struct {
-	run func(ctx context.Context, args ...string) (string, error)
+	// run은 host의 데몬에 docker 명령을 실행한다. host가 비어 있으면 docker가 연결 대상을 고른다.
+	run func(ctx context.Context, host string, args ...string) (string, error)
+	// host는 Check에서 확인한 연결 주소다. 도중에 docker 설정이 바뀌어도 같은 데몬에서 생성하고 정리한다.
+	host string
 	// hideStderr는 docker의 오류 원문에 환경 변수 파일의 내용이 섞일 수 있음을 뜻한다.
 	hideStderr bool
 }
@@ -81,9 +84,13 @@ func (e *commandError) Error() string {
 
 func (e *commandError) Unwrap() error { return e.err }
 
-func runDocker(ctx context.Context, args ...string) (string, error) {
+func runDocker(ctx context.Context, host string, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmdArgs := args
+	if host != "" {
+		cmdArgs = append([]string{"--host", host}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "docker", cmdArgs...)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = commandWaitDelay
@@ -102,7 +109,7 @@ func runDocker(ctx context.Context, args ...string) (string, error) {
 
 // execute는 docker 명령을 실행하고, 필요하면 오류에서 docker의 출력을 숨긴다.
 func (c *Client) execute(ctx context.Context, args ...string) (string, error) {
-	output, err := c.run(ctx, args...)
+	output, err := c.run(ctx, c.host, args...)
 	var commandErr *commandError
 	if c.hideStderr && errors.As(err, &commandErr) {
 		commandErr.hidden = true
@@ -175,8 +182,9 @@ func (c *Client) findNetwork(ctx context.Context, name string) (string, error) {
 
 // checkEndpoint는 로컬 소켓이나 파이프로 연결하는지 확인한다.
 // 원격 데몬이면 앱은 다른 장비에서 실행되고 HTTP 요청은 이 장비로 가기 때문이다.
-// 환경 변수와 컨텍스트의 우선순위는 docker 명령에 맡긴다.
+// 환경 변수와 컨텍스트의 우선순위는 docker 명령에 맡기고, 확인한 주소를 이후 명령에 고정한다.
 func (c *Client) checkEndpoint(ctx context.Context) error {
+	c.host = ""
 	host, err := c.command(ctx, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
 	if err != nil {
 		return fmt.Errorf("find docker endpoint: %w", err)
@@ -189,6 +197,7 @@ func (c *Client) checkEndpoint(ctx context.Context) error {
 		}
 		return fmt.Errorf("docker endpoint type %q is not supported: use a local unix socket or named pipe", scheme)
 	}
+	c.host = host
 	return nil
 }
 
