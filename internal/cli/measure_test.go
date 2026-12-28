@@ -23,6 +23,11 @@ func TestParseArgs(t *testing.T) {
 	}
 	shortWait := want
 	shortWait.config.MaxWait = 3 * time.Second
+	limited := want
+	limited.config.Limits = measure.Limits{
+		MilliCPU:    measure.Limit{Specified: true, Value: 500},
+		MemoryBytes: measure.Limit{Specified: true},
+	}
 	oneRun := want
 	oneRun.runs = 1
 
@@ -34,6 +39,9 @@ func TestParseArgs(t *testing.T) {
 	}{
 		{name: "defaults", args: valid, want: want},
 		{name: "max wait", args: with("--max-wait", "3s"), want: shortWait},
+		{name: "limits", args: with("--cpu", "500m", "--memory", "none"), want: limited},
+		{name: "invalid cpu", args: with("--cpu", "half"), wantErr: true},
+		{name: "invalid memory", args: with("--memory", "768M"), wantErr: true},
 		{name: "one run", args: with("--runs", "1"), want: oneRun},
 		{name: "zero runs", args: with("--runs", "0"), wantErr: true},
 		{name: "negative runs", args: with("--runs", "-1"), wantErr: true},
@@ -215,10 +223,10 @@ func TestPrintSummary(t *testing.T) {
 		{name: "not started", report: measure.Report{Image: "api:local", Requested: 3}},
 		{
 			name: "partial failure",
-			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 5, Runs: []measure.StartupResult{
+			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 5, Limits: measure.Limits{MilliCPU: measure.Limit{Specified: true, Value: 500}}, Runs: []measure.StartupResult{
 				readyResult(8200 * time.Millisecond), readyResult(8500 * time.Millisecond), {Outcome: measure.TimedOut},
 			}},
-			want: "image: api:local (sha256:abc)\n" +
+			want: "image: api:local (sha256:abc)\nrequested limits: cpu 500m, memory not specified\n" +
 				"runs: 5 requested, 3 completed, 2 ready, 1 failed\n" +
 				"startup time: min 8.20s, median 8.35s, max 8.50s (samples: 2)\n" +
 				"check the port, path, and dependent services\n",
@@ -226,7 +234,7 @@ func TestPrintSummary(t *testing.T) {
 		{
 			name:   "no runs",
 			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 1},
-			want: "image: api:local (sha256:abc)\nruns: 1 requested, 0 completed, 0 ready, 0 failed\n" +
+			want: "image: api:local (sha256:abc)\nrequested limits: cpu not specified, memory not specified\nruns: 1 requested, 0 completed, 0 ready, 0 failed\n" +
 				"startup time: no usable samples\n",
 		},
 	}

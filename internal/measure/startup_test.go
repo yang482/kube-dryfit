@@ -26,6 +26,7 @@ type fakeRuntime struct {
 
 	created       Run
 	images        []string
+	limits        Limits
 	removed       []Run
 	uncertain     bool
 	removeCtxErr  error
@@ -39,6 +40,7 @@ func (f *fakeRuntime) Check(context.Context, string) (string, error) {
 func (f *fakeRuntime) Create(_ context.Context, spec Spec) (string, error) {
 	f.created = spec.Run
 	f.images = append(f.images, spec.Image)
+	f.limits = spec.Limits
 	return "container-id", f.createErr
 }
 
@@ -265,6 +267,23 @@ func TestStartupRuntimeErrors(t *testing.T) {
 				t.Errorf("uncertain = %v, want %v", tt.runtime.uncertain, tt.wantUncertain)
 			}
 		})
+	}
+}
+
+func TestStartupReportsUnconfirmedLimits(t *testing.T) {
+	cfg := testConfig(time.Second)
+	cfg.Limits = Limits{MilliCPU: Limit{Specified: true, Value: 500}, MemoryBytes: Limit{Specified: true, Value: 1 << 30}}
+	runtime := &fakeRuntime{state: State{ExitCode: 1, Limits: AppliedLimits{NanoCPU: 500_000_000}}}
+
+	result, err := Startup(t.Context(), runtime, cfg)
+	if err != nil {
+		t.Fatalf("Startup() error = %v", err)
+	}
+	if result.CPUUnconfirmed || !result.MemoryUnconfirmed {
+		t.Errorf("Startup() = %+v, want only memory unconfirmed", result)
+	}
+	if runtime.limits != cfg.Limits {
+		t.Errorf("created limits = %+v, want %+v", runtime.limits, cfg.Limits)
 	}
 }
 

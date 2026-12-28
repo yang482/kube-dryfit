@@ -1,6 +1,6 @@
 # kube-dryfit 설계
 
-첫 시제품이 따라야 할 동작과 추천 규칙이다. 현재 [개발 단계](#개발-단계)의 1단계와 2단계의 반복 측정까지 구현했고 나머지는 설계다. 수치 기준은 샘플 앱으로 검증하면서 조정한다. 코드 구조와 오류 처리는 [개발 규칙](convention.md)을 따른다.
+첫 시제품이 따라야 할 동작과 추천 규칙이다. 현재 [개발 단계](#개발-단계)의 1단계와 2단계의 반복 측정, 자원 제한까지 구현했고 나머지는 설계다. 수치 기준은 샘플 앱으로 검증하면서 조정한다. 코드 구조와 오류 처리는 [개발 규칙](convention.md)을 따른다.
 
 ## 목표와 범위
 
@@ -40,7 +40,7 @@ kube-dryfit measure --image api:local --port 8080 --path /ready \
 | `--memory 768Mi` | `--memory 768m --memory-swap 768m` |
 | `--env-file`, `--network` | 같은 이름의 옵션 |
 
-CPU는 코어 수와 `m`, 메모리는 `Mi`와 `Gi`를 받는다. 지원하지 않는 단위는 실행 전에 거절한다. `none`이면 해당 옵션을 생략한다. 스왑을 쓰지 않도록 [메모리와 스왑의 합산 한도](https://docs.docker.com/engine/containers/resource_constraints/)를 메모리 제한과 같게 둔다.
+CPU는 코어 수(소수점 아래 세 자리까지)와 `m`, 메모리는 `Mi`와 `Gi`를 받는다. 지원하지 않는 단위는 실행 전에 거절한다. 실제 명령에는 같은 크기의 코어 수와 바이트 값을 전달한다. 컨테이너를 시작한 뒤 Docker 설정에 기록된 제한이 요청과 다르면 경고한다. `none`이면 해당 옵션을 생략한다. 스왑을 쓰지 않도록 [메모리와 스왑의 합산 한도](https://docs.docker.com/engine/containers/resource_constraints/)를 메모리 제한과 같게 둔다.
 
 ### 출력 언어
 

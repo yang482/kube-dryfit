@@ -43,9 +43,10 @@ type Run struct {
 
 // Spec은 컨테이너 생성 조건이다.
 type Spec struct {
-	Run   Run
-	Image string
-	Port  int
+	Run    Run
+	Image  string
+	Port   int
+	Limits Limits
 }
 
 // State는 시작 요청 이후의 컨테이너 상태다.
@@ -55,13 +56,15 @@ type State struct {
 	StartedAt time.Time
 	// Address는 컨테이너 포트에 연결된 호스트 주소다. 연결이 없으면 비어 있다.
 	Address string
+	Limits  AppliedLimits
 }
 
 // Config는 측정 대상과 최대 대기 시간이다.
 type Config struct {
-	Image string
-	Port  int
-	Path  string
+	Image  string
+	Port   int
+	Path   string
+	Limits Limits
 	// MaxWait는 시작 요청이 정상 반환한 뒤부터 센다.
 	MaxWait time.Duration
 }
@@ -89,6 +92,10 @@ type StartupResult struct {
 	// LastStatus와 LastError는 마지막으로 끝난 HTTP 요청의 결과다. 둘 중 하나만 채운다.
 	LastStatus int
 	LastError  error
+
+	// CPUUnconfirmed와 MemoryUnconfirmed는 런타임의 설정이 요청한 제한과 다름을 뜻한다.
+	CPUUnconfirmed    bool
+	MemoryUnconfirmed bool
 }
 
 // ClockSuspect는 런타임과 호스트의 시계가 어긋난 것으로 보이는지 알려준다.
@@ -124,7 +131,7 @@ func Startup(ctx context.Context, runtime Runtime, cfg Config) (result StartupRe
 		}
 	}()
 
-	id, err := runtime.Create(ctx, Spec{Run: run, Image: cfg.Image, Port: cfg.Port})
+	id, err := runtime.Create(ctx, Spec{Run: run, Image: cfg.Image, Port: cfg.Port, Limits: cfg.Limits})
 	if err != nil {
 		uncertain = errors.Is(err, ErrCreateUncertain)
 		return StartupResult{}, fmt.Errorf("create container: %w", err)
@@ -153,8 +160,13 @@ func observe(ctx context.Context, runtime Runtime, id string, cfg Config, reques
 	if err != nil {
 		return StartupResult{}, fmt.Errorf("inspect container: %w", err)
 	}
+	result := StartupResult{
+		CPUUnconfirmed:    !cfg.Limits.cpuMatches(state.Limits),
+		MemoryUnconfirmed: !cfg.Limits.memoryMatches(state.Limits),
+	}
 	if !state.Running {
-		return StartupResult{Outcome: Exited, ExitCode: state.ExitCode}, nil
+		result.Outcome, result.ExitCode = Exited, state.ExitCode
+		return result, nil
 	}
 	if state.Address == "" {
 		return StartupResult{}, fmt.Errorf("container port %d is not published", cfg.Port)
@@ -179,7 +191,6 @@ func observe(ctx context.Context, runtime Runtime, id string, cfg Config, reques
 	client, closeClient := newHTTPClient()
 	defer closeClient()
 
-	var result StartupResult
 	for {
 		status, err := probe(waitCtx, client, "http://"+state.Address+cfg.Path)
 		now := time.Now()

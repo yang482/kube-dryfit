@@ -223,6 +223,40 @@ func TestIntegrationRenamedContainerIsReported(t *testing.T) {
 	}
 }
 
+func TestIntegrationLimits(t *testing.T) {
+	image := buildSample(t, "SAMPLE_MODE=ready")
+	limit := func(value int64) measure.Limit { return measure.Limit{Specified: true, Value: value} }
+	cfg := measure.Config{Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second}
+
+	t.Run("applied", func(t *testing.T) {
+		cfg := cfg
+		cfg.Limits = measure.Limits{MilliCPU: limit(500), MemoryBytes: limit(64 << 20)}
+		runtime := &recorder{Client: New()}
+		result, err := measure.Startup(t.Context(), runtime, cfg)
+		if err != nil {
+			t.Fatalf("Startup() error = %v", err)
+		}
+		if result.Outcome != measure.Ready || result.CPUUnconfirmed || result.MemoryUnconfirmed {
+			t.Errorf("Startup() = %+v, want ready with confirmed limits", result)
+		}
+		runtime.assertRemoved(t)
+	})
+	// 만들어지지 않은 것이 분명하므로 정리 기한까지 기다리지 않는다.
+	t.Run("rejected", func(t *testing.T) {
+		for name, limits := range map[string]measure.Limits{
+			"cpu":    {MilliCPU: limit(1_000_000)},
+			"memory": {MemoryBytes: limit(1 << 20)},
+		} {
+			cfg := cfg
+			cfg.Limits = limits
+			_, err := measure.Startup(t.Context(), New(), cfg)
+			if err == nil || errors.Is(err, measure.ErrCreateUncertain) {
+				t.Errorf("%s: Startup() error = %v, want a definite rejection", name, err)
+			}
+		}
+	})
+}
+
 // 첫 회차가 끝난 뒤 태그를 종료되는 이미지로 옮겨도 처음 확인한 이미지로 계속 측정해야 한다.
 func TestIntegrationRepeatKeepsImage(t *testing.T) {
 	const delay = 500 * time.Millisecond

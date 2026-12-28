@@ -31,6 +31,7 @@ const (
 	// 전체 조회 결과에는 환경 변수 값이 있으므로 필요한 필드만 받는다.
 	inspectFormat = `{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Config.Labels}},` +
 		`"state":{"running":{{json .State.Running}},"exitCode":{{json .State.ExitCode}},"startedAt":{{json .State.StartedAt}}},` +
+		`"limits":{"nanoCpu":{{json .HostConfig.NanoCpus}},"memory":{{json .HostConfig.Memory}},"memorySwap":{{json .HostConfig.MemorySwap}}},` +
 		`"ports":{{json .NetworkSettings.Ports}}}`
 )
 
@@ -143,14 +144,15 @@ func localEndpoint(host string) bool {
 
 // Create는 컨테이너 포트를 호스트의 루프백 임시 포트에 연결해 컨테이너를 만든다.
 func (c *Client) Create(ctx context.Context, spec measure.Spec) (string, error) {
-	id, err := c.command(ctx, "create",
+	args := []string{"create",
 		"--pull", "never",
 		"--name", spec.Run.Name,
-		"--label", labelManaged+"=true",
-		"--label", labelRunID+"="+spec.Run.ID,
-		"--publish", loopback+"::"+strconv.Itoa(spec.Port),
-		spec.Image,
-	)
+		"--label", labelManaged + "=true",
+		"--label", labelRunID + "=" + spec.Run.ID,
+		"--publish", loopback + "::" + strconv.Itoa(spec.Port),
+	}
+	args = append(args, limitArgs(spec.Limits)...)
+	id, err := c.command(ctx, append(args, spec.Image)...)
 	if err != nil {
 		if createRejected(err, spec.Run.Name) {
 			return "", err
@@ -163,6 +165,20 @@ func (c *Client) Create(ctx context.Context, spec measure.Spec) (string, error) 
 	return id, nil
 }
 
+// limitArgs는 제한이 없는 항목의 옵션을 생략한다.
+func limitArgs(limits measure.Limits) []string {
+	var args []string
+	if milli := limits.MilliCPU.Value; milli > 0 {
+		args = append(args, "--cpus", fmt.Sprintf("%d.%03d", milli/1000, milli%1000))
+	}
+	if bytes := limits.MemoryBytes.Value; bytes > 0 {
+		// 합산 한도를 메모리 제한과 같게 둬 스왑을 쓰지 않게 한다.
+		value := strconv.FormatInt(bytes, 10) + "b"
+		args = append(args, "--memory", value, "--memory-swap", value)
+	}
+	return args
+}
+
 // createRejected는 컨테이너가 만들어지지 않았다는 근거가 분명한지 확인한다.
 // 아는 문구가 아니면 거짓이므로, docker의 문구가 바뀌면 생성 여부를 더 오래 확인하게 된다.
 func createRejected(err error, name string) bool {
@@ -173,11 +189,14 @@ func createRejected(err error, name string) bool {
 	if commandErr.notStarted {
 		return true
 	}
+	stderr := strings.ToLower(commandErr.stderr) // docker 버전에 따라 첫 글자의 대소문자가 다르다.
 	for _, reason := range []string{
-		`Conflict. The container name "/` + name + `" is already in use`,
-		"No such image: ",
+		`conflict. the container name "/` + name + `" is already in use`,
+		"no such image: ",
+		"range of cpus is from ",
+		"minimum memory limit allowed is ",
 	} {
-		if strings.Contains(commandErr.stderr, "Error response from daemon: "+reason) {
+		if strings.Contains(stderr, "error response from daemon: "+reason) {
 			return true
 		}
 	}
@@ -199,6 +218,11 @@ type container struct {
 		ExitCode  int       `json:"exitCode"`
 		StartedAt time.Time `json:"startedAt"`
 	} `json:"state"`
+	Limits struct {
+		NanoCPU    int64 `json:"nanoCpu"`
+		Memory     int64 `json:"memory"`
+		MemorySwap int64 `json:"memorySwap"`
+	} `json:"limits"`
 	Ports map[string][]struct {
 		HostPort string `json:"HostPort"`
 	} `json:"ports"`
@@ -226,6 +250,11 @@ func (c *Client) Inspect(ctx context.Context, id string, port int) (measure.Stat
 		Running:   found.State.Running,
 		ExitCode:  found.State.ExitCode,
 		StartedAt: found.State.StartedAt,
+		Limits: measure.AppliedLimits{
+			NanoCPU:         found.Limits.NanoCPU,
+			MemoryBytes:     found.Limits.Memory,
+			MemorySwapBytes: found.Limits.MemorySwap,
+		},
 	}
 	if bindings := found.Ports[strconv.Itoa(port)+"/tcp"]; len(bindings) > 0 {
 		state.Address = net.JoinHostPort(loopback, bindings[0].HostPort)

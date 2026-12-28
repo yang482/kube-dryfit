@@ -25,7 +25,8 @@ const (
 	maxRuns        = 100
 	defaultMaxWait = 120 * time.Second
 
-	usage = "usage: kube-dryfit measure --image IMAGE --port PORT --path PATH [--runs N] [--max-wait DURATION]"
+	usage = "usage: kube-dryfit measure --image IMAGE --port PORT --path PATH\n" +
+		"       [--cpu LIMIT|none] [--memory LIMIT|none] [--runs N] [--max-wait DURATION]"
 )
 
 type options struct {
@@ -52,6 +53,12 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 		fmt.Fprintf(stdout, "run %d/%d: %s\n", number, opts.runs, describe(result))
 		if result.ClockSuspect() {
 			fmt.Fprintf(stderr, "warning: run %d is excluded from statistics; container and host clocks may differ\n", number)
+		}
+		if result.CPUUnconfirmed {
+			fmt.Fprintf(stderr, "warning: run %d: docker settings do not match the requested cpu limit\n", number)
+		}
+		if result.MemoryUnconfirmed {
+			fmt.Fprintf(stderr, "warning: run %d: docker settings do not match the requested memory limit without swap\n", number)
 		}
 	})
 	printSummary(stdout, report)
@@ -103,6 +110,14 @@ func parseArgs(args []string) (options, error) {
 	flags.StringVar(&cfg.Image, "image", "", "")
 	flags.IntVar(&cfg.Port, "port", 0, "")
 	flags.StringVar(&cfg.Path, "path", "", "")
+	limitVar := func(name string, target *measure.Limit, parse func(string) (measure.Limit, error)) {
+		flags.Func(name, "", func(value string) (err error) {
+			*target, err = parse(value)
+			return err
+		})
+	}
+	limitVar("cpu", &cfg.Limits.MilliCPU, parseCPU)
+	limitVar("memory", &cfg.Limits.MemoryBytes, parseMemory)
 	flags.IntVar(&opts.runs, "runs", defaultRuns, "")
 	flags.DurationVar(&cfg.MaxWait, "max-wait", defaultMaxWait, "")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -160,6 +175,7 @@ func printSummary(w io.Writer, report measure.Report) {
 		return // 측정을 시작하지 못했다.
 	}
 	fmt.Fprintf(w, "image: %s (%s)\n", report.Image, report.ImageID)
+	fmt.Fprintf(w, "requested limits: cpu %s, memory %s\n", formatCPU(report.Limits.MilliCPU), formatMemory(report.Limits.MemoryBytes))
 	fmt.Fprintf(w, "runs: %d requested, %d completed, %d ready, %d failed\n",
 		report.Requested, len(report.Runs), report.Ready(), report.Failed())
 	if stats, ok := report.Stats(); ok {

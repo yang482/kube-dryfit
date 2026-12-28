@@ -11,6 +11,7 @@ import (
 type Report struct {
 	Image     string
 	ImageID   string
+	Limits    Limits
 	Requested int
 	// Runs는 결과를 얻은 회차를 실행한 순서대로 담는다.
 	Runs []StartupResult
@@ -26,7 +27,7 @@ type Stats struct {
 // 런타임 오류나 정리 실패, 중단이 발생하면 그때까지의 기록과 오류를 반환한다.
 // onRun은 회차의 결과를 얻을 때마다 1부터 센 회차 번호와 함께 호출된다.
 func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, onRun func(int, StartupResult)) (Report, error) {
-	report := Report{Image: cfg.Image, Requested: runs}
+	report := Report{Image: cfg.Image, Limits: cfg.Limits, Requested: runs}
 	imageID, err := runtime.Check(ctx, cfg.Image)
 	if err != nil {
 		return report, fmt.Errorf("check runtime: %w", err)

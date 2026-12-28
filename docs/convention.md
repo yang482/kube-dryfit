@@ -30,6 +30,8 @@ kube-dryfit/
 │       └── main.go
 ├── internal/
 │   ├── cli/
+│   │   ├── limits.go             # 자원 제한 입력과 표시
+│   │   ├── limits_test.go
 │   │   ├── measure.go
 │   │   └── measure_test.go
 │   ├── docker/
@@ -39,6 +41,8 @@ kube-dryfit/
 │   ├── podman/                   # 지원 결정 시
 │   │   └── podman.go
 │   ├── measure/
+│   │   ├── limits.go
+│   │   ├── limits_test.go
 │   │   ├── repeat.go             # 반복 측정과 통계
 │   │   ├── repeat_test.go
 │   │   ├── startup.go
@@ -113,7 +117,7 @@ kube-dryfit/
 2. 회차마다 고유 ID와 컨테이너 이름을 정한다. **`docker create` 호출 전에** 회차 함수에서 `defer`로 정리를 등록한다. 생성 요청에는 이미지를 내려받지 않도록 `--pull never`를 붙이고, `--name`과 라벨 `io.kube-dryfit.managed=true`, `io.kube-dryfit.run-id=<회차 ID>`를 지정한다.
 3. 정리를 시작할 때 `context.WithTimeout(context.Background(), timeout)`으로 독립된 컨텍스트를 만들고 정리가 끝나면 해제한다. 아래 기한에는 조회와 재확인 시간도 포함한다.
 4. 두 라벨로 컨테이너를 조회한다. **이름과 두 라벨이 모두 일치할 때만** 확인한 컨테이너 ID로 중지하거나 삭제한다. 라벨은 일치하지만 이름이 다르면 건드리지 않고 바로 정리 오류로 보고한다.
-5. 이름 충돌이나 이미지 없음처럼 생성되지 않은 것이 분명한 경우를 빼면 생성 오류는 결과가 불확실한 것으로 본다. 이때는 정리 기한까지 재확인하고, 끝내 찾지 못하면 정리 오류로 보고한다.
+5. 이름 충돌, 이미지 없음, 허용 범위를 벗어난 자원 제한처럼 생성되지 않은 것이 분명한 경우를 빼면 생성 오류는 결과가 불확실한 것으로 본다. 이때는 정리 기한까지 재확인하고, 끝내 찾지 못하면 정리 오류로 보고한다.
 
 | 상황 | 처리 | 정리 기한 |
 |---|---|---|

@@ -4,7 +4,7 @@
 
 kube-dryfit is an offline CLI, currently under development, that runs your app before deployment to gather evidence for choosing Kubernetes settings. Its first goal is to measure how long a single-container HTTP app takes to become ready, then suggest a `startupProbe` configuration and show how it was calculated.
 
-**The project is at an early stage, and it can only take repeated HTTP readiness measurements.** Resource limits, recommendations, and YAML output are planned.
+**The project is at an early stage, and it can only take repeated HTTP readiness measurements under resource limits.** Recommendations, and YAML output are planned.
 
 ## Run it from source
 
@@ -21,6 +21,8 @@ Each run measures the time to readiness in a new container. The output shows ind
 
 | Option | Default | Meaning |
 |---|---|---|
+| `--cpu` | Not specified | CPU limit such as `500m` or `0.5`, or `none` for no limit |
+| `--memory` | Not specified | Memory limit such as `768Mi` or `1Gi`, or `none` for no limit; swap is disabled |
 | `--runs` | `3` | Number of runs, from 1 to 100 |
 | `--max-wait` | `120s` | Maximum time to wait for the app to become ready in each run |
 

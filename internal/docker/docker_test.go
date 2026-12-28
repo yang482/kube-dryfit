@@ -17,6 +17,7 @@ var testRun = measure.Run{ID: "abc123", Name: "kube-dryfit-abc123"}
 const ownedContainer = `{"id":"full-id","name":"/kube-dryfit-abc123",` +
 	`"labels":{"io.kube-dryfit.managed":"true","io.kube-dryfit.run-id":"abc123"},` +
 	`"state":{"running":true,"exitCode":0,"startedAt":"2026-01-02T03:04:05.123456789Z"},` +
+	`"limits":{"nanoCpu":500000000,"memory":805306368,"memorySwap":805306368},` +
 	`"ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}}`
 
 func TestCreateArguments(t *testing.T) {
@@ -41,6 +42,32 @@ func TestCreateArguments(t *testing.T) {
 	}
 }
 
+func TestLimitArgs(t *testing.T) {
+	limit := func(value int64) measure.Limit { return measure.Limit{Specified: true, Value: value} }
+	tests := []struct {
+		name   string
+		limits measure.Limits
+		want   []string
+	}{
+		{name: "not specified"},
+		{name: "none", limits: measure.Limits{MilliCPU: limit(0), MemoryBytes: limit(0)}},
+		{name: "half cpu", limits: measure.Limits{MilliCPU: limit(500)}, want: []string{"--cpus", "0.500"}},
+		{name: "more than one cpu", limits: measure.Limits{MilliCPU: limit(1050)}, want: []string{"--cpus", "1.050"}},
+		{
+			name: "memory without swap", limits: measure.Limits{MemoryBytes: limit(768 << 20)},
+			want: []string{"--memory", "805306368b", "--memory-swap", "805306368b"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := limitArgs(tt.limits); !slices.Equal(got, tt.want) {
+				t.Errorf("limitArgs() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCreateUncertain(t *testing.T) {
 	failed := func(stderr string) error {
 		return &commandError{command: "create", stderr: stderr, err: errors.New("exit status 1")}
@@ -53,6 +80,8 @@ func TestCreateUncertain(t *testing.T) {
 		{name: "not started", err: &commandError{command: "create", notStarted: true, err: errors.New("not found")}},
 		{name: "name conflict", err: failed(`Error response from daemon: Conflict. The container name "/kube-dryfit-abc123" is already in use by container "other".`)},
 		{name: "missing image", err: failed("Error response from daemon: No such image: api:local")},
+		{name: "too many cpus", err: failed("Error response from daemon: range of CPUs is from 0.01 to 8.00, as there are only 8 CPUs available")},
+		{name: "too little memory", err: failed("Error response from daemon: Minimum memory limit allowed is 6MB")},
 		{name: "other name conflict", err: failed(`Error response from daemon: Conflict. The container name "/other" is already in use by container "x".`), want: true},
 		{name: "unknown daemon error", err: failed("Error response from daemon: something failed"), want: true},
 		{name: "changed wording", err: failed("Error response from daemon: name already taken"), want: true},
@@ -218,7 +247,9 @@ func TestInspect(t *testing.T) {
 		{
 			name:   "running",
 			output: ownedContainer,
-			want:   measure.State{Running: true, StartedAt: startedAt, Address: "127.0.0.1:49153"},
+			want: measure.State{Running: true, StartedAt: startedAt, Address: "127.0.0.1:49153", Limits: measure.AppliedLimits{
+				NanoCPU: 500_000_000, MemoryBytes: 768 << 20, MemorySwapBytes: 768 << 20,
+			}},
 		},
 		{
 			name:   "exited",
