@@ -4,22 +4,22 @@
 
 배포 전에 앱을 직접 실행해 Kubernetes 설정값을 정할 근거를 만드는 오프라인 CLI를 개발하고 있습니다. 첫 목표는 단일 컨테이너 HTTP 앱의 준비 시간을 측정해 `startupProbe` 설정 후보와 계산 근거를 제시하는 것입니다.
 
-**현재 초기 개발 단계로 CLI 진입점만 구현되어 있습니다.** Docker 측정, 설정 추천, YAML 출력은 개발 예정입니다.
+**현재 초기 개발 단계로 HTTP 준비 시간을 한 번 재는 기능만 구현되어 있습니다.** 반복 측정, 자원 제한, 설정 추천, YAML 출력은 개발 예정입니다.
 
 ## 개발 환경에서 실행 확인
 
-[go.mod](go.mod)에 지정된 Go 1.27.5를 기준으로 개발합니다. 현재 실행 확인에는 Docker나 Kubernetes가 필요하지 않습니다. macOS 터미널과 Windows PowerShell에서 저장소 루트로 이동한 뒤 실행하세요.
+[go.mod](go.mod)에 지정된 Go 1.27.5를 기준으로 개발합니다. 측정하려면 `docker` CLI와 로컬 Docker 데몬이 필요합니다. 아래 예시는 저장소의 샘플 앱을 사용합니다. 이미지를 만들 때 `golang` 이미지가 로컬에 없으면 내려받습니다.
+
+macOS 터미널과 Windows PowerShell에서 저장소 루트로 이동한 뒤 실행하세요.
 
 ```sh
-go version
-go run ./cmd/kube-dryfit
+docker build -t sample-app:local testdata/sample-app
+go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /ready
 ```
 
-실행 결과는 다음과 같습니다.
+준비 시간과 함께, 시작 요청 직전부터 호스트에서 잰 시간을 출력합니다. 측정에 사용한 컨테이너는 자동으로 정리합니다. 앱이 준비되기를 기다릴 최대 시간은 `--max-wait`로 바꿀 수 있으며 기본값은 `120s`입니다.
 
-```text
-Hello, kube-dryfit!
-```
+종료 코드는 [개발 규칙](docs/convention.md#출력과-종료-코드)을 따릅니다.
 
 ## 왜 배포 전에 측정할까요?
 

@@ -1,0 +1,252 @@
+// Package measure는 컨테이너가 시작된 뒤 HTTP 요청에 응답하기까지 걸린 시간을 잰다.
+package measure
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+const (
+	requestTimeout = time.Second
+	retryInterval  = 200 * time.Millisecond
+	cleanupTimeout = 10 * time.Second
+)
+
+// ErrCreateUncertain은 컨테이너가 만들어졌는지 확인하지 못한 채 생성 요청이 끊겼음을 뜻한다.
+var ErrCreateUncertain = errors.New("container creation result is uncertain")
+
+// Runtime은 한 회차를 측정하는 데 필요한 컨테이너 동작이다.
+type Runtime interface {
+	// Check는 런타임에 접근할 수 있고 이미지가 로컬에 있는지 확인한다.
+	Check(ctx context.Context, image string) error
+	// Create는 컨테이너 ID를 반환한다. 생성 여부를 알 수 없으면 ErrCreateUncertain을 감싼다.
+	Create(ctx context.Context, spec Spec) (string, error)
+	Start(ctx context.Context, id string) error
+	Inspect(ctx context.Context, id string, port int) (State, error)
+	// Wait는 컨테이너가 종료될 때까지 기다려 종료 코드를 반환한다.
+	Wait(ctx context.Context, id string) (int, error)
+	// Remove는 이 회차가 만든 컨테이너만 지운다. uncertain이면 뒤늦게 생기는지 기한까지 확인한다.
+	Remove(ctx context.Context, run Run, uncertain bool) error
+}
+
+// Run은 한 회차가 만든 컨테이너를 구분하는 값이다.
+type Run struct {
+	ID   string
+	Name string
+}
+
+// Spec은 컨테이너 생성 조건이다.
+type Spec struct {
+	Run   Run
+	Image string
+	Port  int
+}
+
+// State는 시작 요청 이후의 컨테이너 상태다.
+type State struct {
+	Running   bool
+	ExitCode  int
+	StartedAt time.Time
+	// Address는 컨테이너 포트에 연결된 호스트 주소다. 연결이 없으면 비어 있다.
+	Address string
+}
+
+// Config는 측정 대상과 최대 대기 시간이다.
+type Config struct {
+	Image   string
+	Port    int
+	Path    string
+	MaxWait time.Duration
+}
+
+// Outcome은 한 회차의 결과다. 빈 값은 결과를 얻기 전에 측정이 끝났음을 뜻한다.
+type Outcome string
+
+const (
+	Ready    Outcome = "ready"
+	Exited   Outcome = "exited"
+	TimedOut Outcome = "timed out"
+)
+
+// StartupResult는 한 회차의 측정 기록이다.
+type StartupResult struct {
+	Outcome Outcome
+
+	// ReadyAfter는 런타임이 기록한 시작 시각부터 첫 성공 응답의 헤더를 받은 시각까지다. Ready일 때만 쓴다.
+	ReadyAfter time.Duration
+	// HostElapsed는 시작 요청 직전부터 같은 응답까지를 호스트의 단조 시계로 잰 값이다. Ready일 때만 쓴다.
+	HostElapsed time.Duration
+
+	// ExitCode는 Exited일 때만 쓴다.
+	ExitCode int
+	// LastStatus와 LastError는 마지막으로 끝난 HTTP 요청의 결과다. 둘 중 하나만 채운다.
+	LastStatus int
+	LastError  error
+}
+
+// ClockSuspect는 런타임과 호스트의 시계가 어긋난 것으로 보이는지 알려준다.
+// HostElapsed가 시작 요청까지 포함하므로 정상이라면 ReadyAfter는 0 이상 HostElapsed 이하다.
+func (r StartupResult) ClockSuspect() bool {
+	return r.Outcome == Ready && (r.ReadyAfter < 0 || r.ReadyAfter > r.HostElapsed)
+}
+
+// CleanupError는 컨테이너가 남아 있을 수 있음을 뜻한다.
+type CleanupError struct {
+	Container string
+	Err       error
+}
+
+func (e *CleanupError) Error() string {
+	return fmt.Sprintf("clean up container %s: %v", e.Container, e.Err)
+}
+
+func (e *CleanupError) Unwrap() error { return e.Err }
+
+// Startup은 새 컨테이너로 준비 시간을 한 번 재고 컨테이너를 정리한다.
+// 앱의 조기 종료와 시간 초과는 오류가 아니라 결과로 반환한다.
+func Startup(ctx context.Context, runtime Runtime, cfg Config) (result StartupResult, err error) {
+	if err := runtime.Check(ctx, cfg.Image); err != nil {
+		return StartupResult{}, fmt.Errorf("check runtime: %w", err)
+	}
+
+	run := newRun()
+	uncertain := false
+	defer func() {
+		// 중단 신호를 받은 뒤에도 정리할 수 있도록 ctx와 분리한다.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		defer cancel()
+		if removeErr := runtime.Remove(cleanupCtx, run, uncertain); removeErr != nil {
+			err = errors.Join(err, &CleanupError{Container: run.Name, Err: removeErr})
+		}
+	}()
+
+	id, err := runtime.Create(ctx, Spec{Run: run, Image: cfg.Image, Port: cfg.Port})
+	if err != nil {
+		uncertain = errors.Is(err, ErrCreateUncertain)
+		return StartupResult{}, fmt.Errorf("create container: %w", err)
+	}
+
+	requestedAt := time.Now()
+	if err := runtime.Start(ctx, id); err != nil {
+		return StartupResult{}, fmt.Errorf("start container: %w", err)
+	}
+	return observe(ctx, runtime, id, cfg, requestedAt)
+}
+
+func newRun() Run {
+	var value [8]byte
+	rand.Read(value[:]) // 실패하면 오류를 반환하지 않고 프로그램을 종료한다.
+	id := hex.EncodeToString(value[:])
+	return Run{ID: id, Name: "kube-dryfit-" + id}
+}
+
+// observe는 준비, 종료, 시간 초과 중 먼저 일어난 일을 기록한다.
+func observe(ctx context.Context, runtime Runtime, id string, cfg Config, requestedAt time.Time) (StartupResult, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, cfg.MaxWait)
+	defer cancel()
+
+	state, err := runtime.Inspect(ctx, id, cfg.Port)
+	if err != nil {
+		return StartupResult{}, fmt.Errorf("inspect container: %w", err)
+	}
+	if !state.Running {
+		return StartupResult{Outcome: Exited, ExitCode: state.ExitCode}, nil
+	}
+	if state.Address == "" {
+		return StartupResult{}, fmt.Errorf("container port %d is not published", cfg.Port)
+	}
+
+	var (
+		exitCode int
+		exitErr  error
+	)
+	exited := make(chan struct{})
+	go func() {
+		exitCode, exitErr = runtime.Wait(waitCtx, id)
+		close(exited)
+		cancel() // 진행 중인 HTTP 요청도 바로 끝낸다.
+	}()
+	// 종료 감시가 끝난 뒤에 컨테이너를 정리한다.
+	defer func() {
+		cancel()
+		<-exited
+	}()
+
+	client, closeClient := newHTTPClient()
+	defer closeClient()
+
+	var result StartupResult
+	for {
+		status, err := probe(waitCtx, client, "http://"+state.Address+cfg.Path)
+		now := time.Now()
+		if err == nil && status >= 200 && status < 400 {
+			result.Outcome = Ready
+			result.LastStatus, result.LastError = status, nil
+			result.ReadyAfter = now.Sub(state.StartedAt)
+			result.HostElapsed = now.Sub(requestedAt)
+			return result, nil
+		}
+		// 측정이 끝나면서 끊긴 요청은 앱의 응답이 아니므로 기록하지 않는다.
+		if waitCtx.Err() == nil {
+			result.LastStatus, result.LastError = status, err
+		}
+
+		select {
+		case <-time.After(retryInterval):
+			continue
+		case <-waitCtx.Done():
+		}
+
+		<-exited
+		switch {
+		case ctx.Err() != nil:
+			return StartupResult{}, ctx.Err()
+		case exitErr == nil:
+			result.Outcome, result.ExitCode = Exited, exitCode
+			return result, nil
+		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
+			result.Outcome = TimedOut
+			return result, nil
+		default:
+			return StartupResult{}, fmt.Errorf("wait for container: %w", exitErr)
+		}
+	}
+}
+
+func newHTTPClient() (*http.Client, func()) {
+	// 회차 안에서도 매번 새로 연결하고, 환경 변수의 프록시 설정은 따르지 않는다.
+	transport := &http.Transport{DisableKeepAlives: true}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   requestTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return client, transport.CloseIdleConnections
+}
+
+// probe는 응답 헤더를 받으면 본문을 기다리지 않고 상태 코드를 반환한다.
+func probe(ctx context.Context, client *http.Client, target string) (int, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return 0, fmt.Errorf("create request: %w", err)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		// 임시 포트가 든 주소는 진단에 도움이 되지 않으므로 원인만 남긴다.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return 0, err
+	}
+	response.Body.Close()
+	return response.StatusCode, nil
+}

@@ -1,0 +1,172 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yang482/kube-dryfit/internal/measure"
+)
+
+func TestParseArgs(t *testing.T) {
+	valid := []string{"measure", "--image", "api:local", "--port", "8080", "--path", "/ready"}
+	with := func(extra ...string) []string {
+		return append(append([]string{}, valid...), extra...)
+	}
+	want := measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait}
+	shortWait := want
+	shortWait.MaxWait = 3 * time.Second
+
+	tests := []struct {
+		name    string
+		args    []string
+		want    measure.Config
+		wantErr bool
+	}{
+		{name: "defaults", args: valid, want: want},
+		{name: "max wait", args: with("--max-wait", "3s"), want: shortWait},
+		{name: "no command", wantErr: true},
+		{name: "unknown command", args: []string{"apply"}, wantErr: true},
+		{name: "unknown option", args: with("--unknown"), wantErr: true},
+		{name: "extra argument", args: with("extra"), wantErr: true},
+		{name: "missing image", args: []string{"measure", "--port", "8080", "--path", "/ready"}, wantErr: true},
+		{name: "image looks like option", args: with("--image=--privileged"), wantErr: true},
+		{name: "missing port", args: []string{"measure", "--image", "api:local", "--path", "/ready"}, wantErr: true},
+		{name: "port out of range", args: with("--port", "65536"), wantErr: true},
+		{name: "missing path", args: []string{"measure", "--image", "api:local", "--port", "8080"}, wantErr: true},
+		{name: "relative path", args: with("--path", "ready"), wantErr: true},
+		{name: "invalid path", args: with("--path", "/%zz"), wantErr: true},
+		{name: "zero max wait", args: with("--max-wait", "0s"), wantErr: true},
+		{name: "max wait without unit", args: with("--max-wait", "3"), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseArgs(tt.args)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("parseArgs() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("parseArgs() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseArgsHelp(t *testing.T) {
+	for _, args := range [][]string{{"--help"}, {"measure", "--help"}} {
+		if _, err := parseArgs(args); !errors.Is(err, flag.ErrHelp) {
+			t.Errorf("parseArgs(%v) error = %v, want %v", args, err, flag.ErrHelp)
+		}
+	}
+}
+
+func TestExitCode(t *testing.T) {
+	cleanupErr := &measure.CleanupError{Container: "kube-dryfit-test", Err: errors.New("remove failed")}
+	tests := []struct {
+		name        string
+		outcome     measure.Outcome
+		err         error
+		interrupted bool
+		want        int
+	}{
+		{name: "ready", outcome: measure.Ready, want: exitOK},
+		{name: "exited", outcome: measure.Exited, want: exitNotReady},
+		{name: "timed out", outcome: measure.TimedOut, want: exitNotReady},
+		{name: "runtime error", err: errors.New("connection failed"), want: exitError},
+		{name: "interrupted", err: context.Canceled, interrupted: true, want: exitInterrupted},
+		{name: "cleanup failed after exit", outcome: measure.Exited, err: cleanupErr, want: exitError},
+		{
+			name:        "cleanup failed after interrupt",
+			err:         errors.Join(context.Canceled, cleanupErr),
+			interrupted: true,
+			want:        exitError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.interrupted {
+				cancel()
+			}
+			if got := exitCode(ctx, measure.StartupResult{Outcome: tt.outcome}, tt.err); got != tt.want {
+				t.Errorf("exitCode() = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestExecuteUsage(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		want       int
+		wantStdout bool
+	}{
+		{name: "help", args: []string{"--help"}, want: exitOK, wantStdout: true},
+		{name: "invalid input", args: []string{"measure"}, want: exitUsage},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			// 입력 단계에서 끝나므로 런타임을 쓰지 않는다.
+			if got := execute(t.Context(), tt.args, nil, &stdout, &stderr); got != tt.want {
+				t.Errorf("execute() = %d, want %d", got, tt.want)
+			}
+			output, other := &stderr, &stdout
+			if tt.wantStdout {
+				output, other = &stdout, &stderr
+			}
+			if !strings.Contains(output.String(), usage) || other.Len() != 0 {
+				t.Errorf("stdout = %q, stderr = %q", stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestPrintResult(t *testing.T) {
+	tests := []struct {
+		name   string
+		result measure.StartupResult
+		want   string
+	}{
+		{name: "no result"},
+		{
+			name: "ready",
+			result: measure.StartupResult{
+				Outcome: measure.Ready, LastStatus: 200,
+				ReadyAfter: 1500 * time.Millisecond, HostElapsed: 1750 * time.Millisecond,
+			},
+			want: "ready after 1.50s (HTTP 200)\nhost elapsed 1.75s, including the start request\n",
+		},
+		{
+			name:   "exited",
+			result: measure.StartupResult{Outcome: measure.Exited, ExitCode: 7, LastError: errors.New("EOF")},
+			want: "app exited before becoming ready (exit code 7)\nlast HTTP error: EOF\n" +
+				"check the port, path, and dependent services\n",
+		},
+		{
+			name:   "timed out",
+			result: measure.StartupResult{Outcome: measure.TimedOut, LastStatus: 503},
+			want: "app did not become ready within the maximum wait\nlast HTTP status: 503\n" +
+				"check the port, path, and dependent services\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			printResult(&output, tt.result)
+			if output.String() != tt.want {
+				t.Errorf("printResult() = %q, want %q", output.String(), tt.want)
+			}
+		})
+	}
+}

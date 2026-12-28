@@ -1,0 +1,294 @@
+package measure
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// fakeRuntime은 컨테이너 대신 테스트 서버의 주소를 돌려준다.
+type fakeRuntime struct {
+	checkErr   error
+	createErr  error
+	startErr   error
+	inspectErr error
+	removeErr  error
+	state      State
+	// wait가 없으면 측정이 끝날 때까지 실행 중인 앱으로 본다.
+	wait func(ctx context.Context) (int, error)
+
+	created       Run
+	removed       []Run
+	uncertain     bool
+	removeCtxErr  error
+	removeHasTime bool
+}
+
+func (f *fakeRuntime) Check(context.Context, string) error { return f.checkErr }
+
+func (f *fakeRuntime) Create(_ context.Context, spec Spec) (string, error) {
+	f.created = spec.Run
+	return "container-id", f.createErr
+}
+
+func (f *fakeRuntime) Start(context.Context, string) error { return f.startErr }
+
+func (f *fakeRuntime) Inspect(context.Context, string, int) (State, error) {
+	state := f.state
+	if state.StartedAt.IsZero() {
+		state.StartedAt = time.Now()
+	}
+	return state, f.inspectErr
+}
+
+func (f *fakeRuntime) Wait(ctx context.Context, _ string) (int, error) {
+	if f.wait != nil {
+		return f.wait(ctx)
+	}
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (f *fakeRuntime) Remove(ctx context.Context, run Run, uncertain bool) error {
+	f.removed = append(f.removed, run)
+	f.uncertain = uncertain
+	f.removeCtxErr = ctx.Err()
+	_, f.removeHasTime = ctx.Deadline()
+	return f.removeErr
+}
+
+func (f *fakeRuntime) assertRemoved(t *testing.T) {
+	t.Helper()
+	if len(f.removed) != 1 || f.removed[0] != f.created {
+		t.Errorf("removed runs = %v, want only %v", f.removed, f.created)
+	}
+	if f.removeCtxErr != nil || !f.removeHasTime {
+		t.Errorf("cleanup context: error = %v, has deadline = %v", f.removeCtxErr, f.removeHasTime)
+	}
+}
+
+func startServer(t *testing.T, handler http.HandlerFunc) State {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return State{Running: true, Address: strings.TrimPrefix(server.URL, "http://")}
+}
+
+func testConfig(maxWait time.Duration) Config {
+	return Config{Image: "sample:local", Port: 8080, Path: "/ready", MaxWait: maxWait}
+}
+
+func TestStartupReadyAfterRetry(t *testing.T) {
+	var requests atomic.Int32
+	runtime := &fakeRuntime{state: startServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ready" {
+			t.Errorf("path = %q, want /ready", r.URL.Path)
+		}
+		if requests.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	})}
+
+	result, err := Startup(t.Context(), runtime, testConfig(10*time.Second))
+	if err != nil {
+		t.Fatalf("Startup() error = %v", err)
+	}
+	if result.Outcome != Ready || result.LastStatus != http.StatusOK || result.LastError != nil {
+		t.Errorf("Startup() = %+v, want ready with status 200", result)
+	}
+	if result.ReadyAfter < 2*retryInterval || result.HostElapsed < result.ReadyAfter {
+		t.Errorf("ready after %v, host elapsed %v", result.ReadyAfter, result.HostElapsed)
+	}
+	if result.ClockSuspect() {
+		t.Error("ClockSuspect() = true, want false")
+	}
+	runtime.assertRemoved(t)
+}
+
+func TestStartupDoesNotFollowRedirect(t *testing.T) {
+	runtime := &fakeRuntime{state: startServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ready" {
+			t.Errorf("redirect followed to %q", r.URL.Path)
+		}
+		http.Redirect(w, r, "/login", http.StatusFound)
+	})}
+
+	result, err := Startup(t.Context(), runtime, testConfig(10*time.Second))
+	if err != nil {
+		t.Fatalf("Startup() error = %v", err)
+	}
+	if result.Outcome != Ready || result.LastStatus != http.StatusFound {
+		t.Errorf("Startup() = %+v, want ready with status 302", result)
+	}
+}
+
+func TestStartupTimesOut(t *testing.T) {
+	runtime := &fakeRuntime{state: startServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})}
+
+	result, err := Startup(t.Context(), runtime, testConfig(500*time.Millisecond))
+	if err != nil {
+		t.Fatalf("Startup() error = %v", err)
+	}
+	if result.Outcome != TimedOut || result.LastStatus != http.StatusServiceUnavailable {
+		t.Errorf("Startup() = %+v, want timeout with status 503", result)
+	}
+	runtime.assertRemoved(t)
+}
+
+func TestStartupExitedWhileProbing(t *testing.T) {
+	requested := make(chan struct{}, 1)
+	state := startServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		select {
+		case requested <- struct{}{}:
+		default:
+		}
+	})
+	runtime := &fakeRuntime{state: state, wait: func(ctx context.Context) (int, error) {
+		select {
+		case <-requested:
+			return 7, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}}
+
+	result, err := Startup(t.Context(), runtime, testConfig(10*time.Second))
+	if err != nil {
+		t.Fatalf("Startup() error = %v", err)
+	}
+	if result.Outcome != Exited || result.ExitCode != 7 {
+		t.Errorf("Startup() = %+v, want exit code 7", result)
+	}
+	runtime.assertRemoved(t)
+}
+
+func TestStartupExitedBeforeInspect(t *testing.T) {
+	runtime := &fakeRuntime{state: State{ExitCode: 1}}
+	result, err := Startup(t.Context(), runtime, testConfig(time.Second))
+	if err != nil {
+		t.Fatalf("Startup() error = %v", err)
+	}
+	if result.Outcome != Exited || result.ExitCode != 1 {
+		t.Errorf("Startup() = %+v, want exit code 1", result)
+	}
+	runtime.assertRemoved(t)
+}
+
+func TestStartupInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runtime := &fakeRuntime{state: startServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		cancel()
+	})}
+
+	result, err := Startup(ctx, runtime, testConfig(10*time.Second))
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Startup() error = %v, want %v", err, context.Canceled)
+	}
+	if result.Outcome != "" {
+		t.Errorf("Startup() outcome = %q, want none", result.Outcome)
+	}
+	runtime.assertRemoved(t)
+}
+
+func TestStartupRuntimeErrors(t *testing.T) {
+	errRuntime := errors.New("runtime failed")
+	tests := []struct {
+		name          string
+		runtime       *fakeRuntime
+		wantErr       error
+		wantRemoved   bool
+		wantUncertain bool
+	}{
+		{name: "check", runtime: &fakeRuntime{checkErr: errRuntime}, wantErr: errRuntime},
+		{name: "create", runtime: &fakeRuntime{createErr: errRuntime}, wantErr: errRuntime, wantRemoved: true},
+		{
+			name:    "uncertain create",
+			runtime: &fakeRuntime{createErr: ErrCreateUncertain}, wantErr: ErrCreateUncertain,
+			wantRemoved: true, wantUncertain: true,
+		},
+		{name: "start", runtime: &fakeRuntime{startErr: errRuntime}, wantErr: errRuntime, wantRemoved: true},
+		{name: "inspect", runtime: &fakeRuntime{inspectErr: errRuntime}, wantErr: errRuntime, wantRemoved: true},
+		{
+			name: "wait",
+			runtime: &fakeRuntime{
+				state: State{Running: true, Address: "127.0.0.1:0"},
+				wait:  func(context.Context) (int, error) { return 0, errRuntime },
+			},
+			wantErr: errRuntime, wantRemoved: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Startup(t.Context(), tt.runtime, testConfig(10*time.Second))
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("Startup() error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantRemoved {
+				tt.runtime.assertRemoved(t)
+			} else if len(tt.runtime.removed) != 0 {
+				t.Errorf("removed runs = %v, want none", tt.runtime.removed)
+			}
+			if tt.runtime.uncertain != tt.wantUncertain {
+				t.Errorf("uncertain = %v, want %v", tt.runtime.uncertain, tt.wantUncertain)
+			}
+		})
+	}
+}
+
+func TestStartupUnpublishedPort(t *testing.T) {
+	runtime := &fakeRuntime{state: State{Running: true}}
+	if _, err := Startup(t.Context(), runtime, testConfig(time.Second)); err == nil {
+		t.Error("Startup() error = nil, want an error")
+	}
+	runtime.assertRemoved(t)
+}
+
+func TestStartupJoinsCleanupError(t *testing.T) {
+	errStart := errors.New("start failed")
+	errRemove := errors.New("remove failed")
+	runtime := &fakeRuntime{startErr: errStart, removeErr: errRemove}
+
+	_, err := Startup(t.Context(), runtime, testConfig(time.Second))
+	var cleanupErr *CleanupError
+	if !errors.As(err, &cleanupErr) {
+		t.Fatalf("Startup() error = %v, want CleanupError", err)
+	}
+	if cleanupErr.Container != runtime.created.Name {
+		t.Errorf("cleanup container = %q, want %q", cleanupErr.Container, runtime.created.Name)
+	}
+	if !errors.Is(err, errStart) || !errors.Is(err, errRemove) {
+		t.Errorf("Startup() error = %v, want both causes", err)
+	}
+}
+
+func TestClockSuspect(t *testing.T) {
+	tests := []struct {
+		name   string
+		result StartupResult
+		want   bool
+	}{
+		{name: "equal", result: StartupResult{Outcome: Ready, ReadyAfter: time.Second, HostElapsed: time.Second}},
+		{name: "negative", result: StartupResult{Outcome: Ready, ReadyAfter: -1, HostElapsed: time.Second}, want: true},
+		{name: "longer than host", result: StartupResult{Outcome: Ready, ReadyAfter: time.Second + 1, HostElapsed: time.Second}, want: true},
+		{name: "not ready", result: StartupResult{Outcome: TimedOut, ReadyAfter: -1}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.result.ClockSuspect(); got != tt.want {
+				t.Errorf("ClockSuspect() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

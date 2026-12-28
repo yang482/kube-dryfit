@@ -4,22 +4,22 @@
 
 kube-dryfit is an offline CLI, currently under development, that runs your app before deployment to gather evidence for choosing Kubernetes settings. Its first goal is to measure how long a single-container HTTP app takes to become ready, then suggest a `startupProbe` configuration and show how it was calculated.
 
-**The project is at an early stage, and only the CLI entry point exists.** Docker-based measurement, recommendations, and YAML output are planned.
+**The project is at an early stage, and it can only take a single HTTP readiness measurement.** Repeated runs, resource limits, recommendations, and YAML output are planned.
 
 ## Run it from source
 
-Development is based on Go 1.27.5, as specified in [go.mod](go.mod). You do not need Docker or Kubernetes to run the current version. From the repository root, in a macOS terminal or Windows PowerShell:
+Development is based on Go 1.27.5, as specified in [go.mod](go.mod). Measuring requires the `docker` CLI and a local Docker daemon. The example below uses the sample app in this repository. Building its image pulls the `golang` image if you do not have it locally.
+
+From the repository root, in a macOS terminal or Windows PowerShell:
 
 ```sh
-go version
-go run ./cmd/kube-dryfit
+docker build -t sample-app:local testdata/sample-app
+go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /ready
 ```
 
-Expected output:
+The output shows the time to readiness, along with the time measured on the host from just before the start request. The container used for the measurement is removed automatically. Use `--max-wait` to change how long to wait for the app to become ready; the default is `120s`.
 
-```text
-Hello, kube-dryfit!
-```
+Exit codes follow the [development conventions](docs/convention.md#출력과-종료-코드) (in Korean).
 
 ## Why measure before deploying?
 

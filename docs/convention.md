@@ -28,8 +28,8 @@ kube-dryfit/
 ├── cmd/
 │   └── kube-dryfit/
 │       └── main.go
-├── internal/                     # 예정
-│   ├── cli/
+├── internal/
+│   ├── cli/                      # 예정
 │   │   └── measure.go
 │   ├── docker/
 │   │   ├── docker.go
@@ -42,10 +42,10 @@ kube-dryfit/
 │   │   ├── startup.go
 │   │   ├── startup_test.go
 │   │   └── shutdown.go           # 종료 측정 단계
-│   ├── recommend/
+│   ├── recommend/                # 예정
 │   │   ├── startup.go
 │   │   └── startup_test.go
-│   └── output/
+│   └── output/                   # 예정
 │       ├── console.go
 │       ├── yaml.go
 │       ├── yaml_test.go
@@ -73,7 +73,7 @@ kube-dryfit/
 
 ## 패키지와 의존 방향
 
-현재 실행 진입점은 `cmd/kube-dryfit/main.go`다. 개발 1단계에서는 여기에 `internal/docker`와 `internal/measure`만 추가한다. 명령과 옵션이 늘어나면 `internal/cli`로 분리한다.
+현재 실행 진입점은 `cmd/kube-dryfit/main.go`다. `internal/docker`와 `internal/measure`가 1회 측정을 맡는다. 명령과 옵션이 늘어나면 `internal/cli`로 분리한다.
 
 | 경로 | 책임 |
 |---|---|
