@@ -1,0 +1,46 @@
+# Go
+/dist/
+/kube-dryfit
+*.exe
+*.test
+*.out
+
+# 환경 변수 파일
+.env
+.env.*
+*.env
+!.env.example
+
+# macOS, Windows
+.DS_Store
+Thumbs.db
+
+# JetBrains (GoLand, IntelliJ IDEA)
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# VS Code, Cursor, Windsurf
+.vscode/*
+!.vscode/extensions.json
+!.vscode/tasks.json
+!.vscode/launch.json
+.history/
+
+# Visual Studio
+.vs/
+*.suo
+*.user
+
+# Eclipse
+.project
+.classpath
+.settings/
+
+# Sublime Text, Vim, Emacs
+*.sublime-workspace
+*.swp
+*.swo
+*~
+\#*\#
