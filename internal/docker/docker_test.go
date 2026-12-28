@@ -42,6 +42,108 @@ func TestCreateArguments(t *testing.T) {
 	}
 }
 
+func TestCreateEnvironmentArguments(t *testing.T) {
+	var got []string
+	client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+		got = args
+		return "full-id", nil
+	}}
+	spec := measure.Spec{Run: testRun, Image: "api:local", Port: 8080, Network: "network-id", EnvFile: "test.env"}
+	if _, err := client.Create(t.Context(), spec); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	want := []string{"--network", "network-id", "--env-file", "test.env", "api:local"}
+	if len(got) < len(want) || !slices.Equal(got[len(got)-len(want):], want) {
+		t.Errorf("docker arguments = %q, want suffix %q", got, want)
+	}
+}
+
+func TestCheckNetwork(t *testing.T) {
+	tests := []struct {
+		name    string
+		output  string
+		err     error
+		wantErr bool
+	}{
+		{name: "bridge", output: `{"id":"network-id","driver":"bridge","internal":false}`},
+		{name: "internal", output: `{"id":"network-id","driver":"bridge","internal":true}`, wantErr: true},
+		{name: "overlay", output: `{"id":"network-id","driver":"overlay","internal":false}`, wantErr: true},
+		{name: "no id", output: `{"driver":"bridge"}`, wantErr: true},
+		{name: "missing", err: errors.New("network not found"), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+				switch args[0] {
+				case "context":
+					return "unix:///var/run/docker.sock", nil
+				case "network":
+					return tt.output, tt.err
+				default:
+					return "sha256:image", nil
+				}
+			}}
+			got, err := client.Check(t.Context(), "api:local", "test")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Check() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if want := (measure.Target{ImageID: "sha256:image", NetworkID: "network-id"}); !tt.wantErr && got != want {
+				t.Errorf("Check() = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// 환경 변수 파일을 쓰면 생성, 시작, 정리 중 어느 오류에도 docker의 출력을 넣지 않는다.
+func TestEnvFileHidesDockerOutput(t *testing.T) {
+	const secret = "fake-secret"
+	fail := func(command, stderr string) error {
+		return &commandError{command: command, stderr: stderr, err: errors.New("exit status 1")}
+	}
+	tests := []struct {
+		name       string
+		createErr  error
+		envFile    string
+		wantReason string
+		wantSecret bool
+	}{
+		{
+			name: "invalid file", envFile: "test.env", wantReason: "invalid format",
+			createErr: fail("create", "docker: --env-file: invalid env file (test.env): no variable name on line '="+secret+"'"),
+		},
+		{name: "unknown create error", envFile: "test.env", wantReason: "hidden", createErr: fail("create", "error: "+secret)},
+		{name: "start error", envFile: "test.env", wantReason: "hidden"},
+		{name: "without env file", wantReason: secret, wantSecret: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+					if args[0] == "create" {
+						return "full-id", tt.createErr
+					}
+					return "", fail(args[0], "error: "+secret)
+				}}
+				_, err := measure.Startup(t.Context(), client, measure.Config{
+					Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second, EnvFile: tt.envFile,
+				})
+				var cleanupErr *measure.CleanupError
+				if !errors.As(err, &cleanupErr) {
+					t.Fatalf("Startup() error = %v, want a joined cleanup error", err)
+				}
+				if got := strings.Contains(err.Error(), secret); got != tt.wantSecret {
+					t.Errorf("error contains docker output = %v, want %v: %v", got, tt.wantSecret, err)
+				}
+				if !strings.Contains(err.Error(), tt.wantReason) {
+					t.Errorf("Startup() error = %v, want reason %q", err, tt.wantReason)
+				}
+			})
+		})
+	}
+}
+
 func TestLimitArgs(t *testing.T) {
 	limit := func(value int64) measure.Limit { return measure.Limit{Specified: true, Value: value} }
 	tests := []struct {
@@ -80,6 +182,7 @@ func TestCreateUncertain(t *testing.T) {
 		{name: "not started", err: &commandError{command: "create", notStarted: true, err: errors.New("not found")}},
 		{name: "name conflict", err: failed(`Error response from daemon: Conflict. The container name "/kube-dryfit-abc123" is already in use by container "other".`)},
 		{name: "missing image", err: failed("Error response from daemon: No such image: api:local")},
+		{name: "invalid env file", err: failed("docker: --env-file: invalid env file (test.env): variable 'A B' contains whitespaces")},
 		{name: "too many cpus", err: failed("Error response from daemon: range of CPUs is from 0.01 to 8.00, as there are only 8 CPUs available")},
 		{name: "too little memory", err: failed("Error response from daemon: Minimum memory limit allowed is 6MB")},
 		{name: "other name conflict", err: failed(`Error response from daemon: Conflict. The container name "/other" is already in use by container "x".`), want: true},
@@ -189,7 +292,7 @@ func TestCommandTimeout(t *testing.T) {
 		}}
 	}
 	check := func(ctx context.Context, c *Client) error {
-		_, err := c.Check(ctx, "api:local")
+		_, err := c.Check(ctx, "api:local", "")
 		return err
 	}
 	tests := []struct {

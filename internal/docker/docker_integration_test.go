@@ -223,6 +223,90 @@ func TestIntegrationRenamedContainerIsReported(t *testing.T) {
 	}
 }
 
+func TestIntegrationEnvFile(t *testing.T) {
+	const secret = "fake-secret"
+	image := buildSample(t, "SAMPLE_MODE=ready")
+	tests := []struct {
+		name, content string
+		wantErr       bool
+	}{
+		{name: "applied", content: "SAMPLE_MODE=exit\n"},
+		{name: "name with space", content: "MY " + secret + "=value\n", wantErr: true},
+		{name: "no name", content: "=" + secret + "\n", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.env")
+			if err := os.WriteFile(path, []byte(tt.content), 0o600); err != nil {
+				t.Fatalf("write env file: %v", err)
+			}
+			runtime := &recorder{Client: New()}
+			result, err := measure.Startup(t.Context(), runtime, measure.Config{
+				Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second, EnvFile: path,
+			})
+			runtime.assertRemoved(t)
+			if !tt.wantErr {
+				if err != nil || result.Outcome != measure.Exited {
+					t.Errorf("Startup() = %+v, %v, want the app to exit", result, err)
+				}
+				return
+			}
+			if err == nil || errors.Is(err, measure.ErrCreateUncertain) || !strings.Contains(err.Error(), "invalid format") {
+				t.Errorf("Startup() error = %v, want a definite env file error", err)
+			}
+			if err != nil && strings.Contains(err.Error(), secret) {
+				t.Errorf("Startup() error exposes the env file: %v", err)
+			}
+		})
+	}
+}
+
+func TestIntegrationNetwork(t *testing.T) {
+	image := buildSample(t, "SAMPLE_MODE=ready")
+	create := func(args ...string) string {
+		name := fmt.Sprintf("kube-dryfit-test-%d", time.Now().UnixNano())
+		if output, err := exec.Command("docker", append([]string{"network", "create"}, append(args, name)...)...).CombinedOutput(); err != nil {
+			t.Fatalf("create network: %v\n%s", err, output)
+		}
+		t.Cleanup(func() {
+			if output, err := exec.Command("docker", "network", "rm", name).CombinedOutput(); err != nil {
+				t.Errorf("remove network: %v\n%s", err, output)
+			}
+		})
+		return name
+	}
+	bridge, internal := create(), create("--internal")
+	cfg := measure.Config{Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second}
+
+	cfg.Network = bridge
+	attached := ""
+	runtime := &recorder{Client: New()}
+	runtime.started = func() {
+		attached, _ = runtime.Client.run(t.Context(), "container", "inspect",
+			"--format", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}", runtime.run.Name)
+	}
+	report, err := measure.Repeat(t.Context(), runtime, cfg, 1, func(int, measure.StartupResult) {})
+	if err != nil || report.Ready() != 1 {
+		t.Errorf("Repeat() = %+v, %v, want one ready run", report, err)
+	}
+	if attached != bridge {
+		t.Errorf("attached network = %q, want %q", attached, bridge)
+	}
+	runtime.assertRemoved(t)
+
+	for _, network := range []string{internal, "host", "none", bridge + "-missing"} {
+		cfg.Network = network
+		runtime := &recorder{Client: New()}
+		if _, err := measure.Repeat(t.Context(), runtime, cfg, 1, func(int, measure.StartupResult) {}); err == nil {
+			t.Errorf("Repeat() with network %q: error = nil, want an error", network)
+		}
+		if runtime.run.ID != "" {
+			t.Errorf("container was created on unsupported network %q", network)
+		}
+	}
+}
+
 func TestIntegrationLimits(t *testing.T) {
 	image := buildSample(t, "SAMPLE_MODE=ready")
 	limit := func(value int64) measure.Limit { return measure.Limit{Specified: true, Value: value} }

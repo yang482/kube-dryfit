@@ -28,13 +28,13 @@ type Stats struct {
 // onRun은 회차의 결과를 얻을 때마다 1부터 센 회차 번호와 함께 호출된다.
 func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, onRun func(int, StartupResult)) (Report, error) {
 	report := Report{Image: cfg.Image, Limits: cfg.Limits, Requested: runs}
-	imageID, err := runtime.Check(ctx, cfg.Image)
+	target, err := runtime.Check(ctx, cfg.Image, cfg.Network)
 	if err != nil {
 		return report, fmt.Errorf("check runtime: %w", err)
 	}
-	// 도중에 태그가 다른 이미지로 바뀌어도 결과가 섞이지 않도록 ID로 실행한다.
-	report.ImageID = imageID
-	cfg.Image = imageID
+	// 도중에 이름이 다른 대상으로 바뀌어도 결과가 섞이지 않도록 ID로 실행한다.
+	report.ImageID = target.ImageID
+	cfg.Image, cfg.Network = target.ImageID, target.NetworkID
 
 	for number := 1; number <= runs; number++ {
 		if err := ctx.Err(); err != nil {

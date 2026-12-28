@@ -92,6 +92,18 @@ func TestRepeatContinuesAfterAppFailure(t *testing.T) {
 	}
 }
 
+func TestRepeatPassesEnvironment(t *testing.T) {
+	runtime := &fakeRuntime{}
+	cfg := testConfig(time.Second)
+	cfg.Network, cfg.EnvFile = "test", "test.env"
+	if _, err := Repeat(t.Context(), runtime, cfg, 1, func(int, StartupResult) {}); err != nil {
+		t.Fatalf("Repeat() error = %v", err)
+	}
+	if runtime.network != "test-id" || runtime.envFile != "test.env" {
+		t.Errorf("network = %q, env file = %q, want test-id and test.env", runtime.network, runtime.envFile)
+	}
+}
+
 func TestRepeatStops(t *testing.T) {
 	errRuntime := errors.New("runtime failed")
 	tests := []struct {

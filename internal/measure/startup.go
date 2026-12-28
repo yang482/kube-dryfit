@@ -23,8 +23,9 @@ var ErrCreateUncertain = errors.New("container creation result is uncertain")
 
 // Runtime은 한 회차를 측정하는 데 필요한 컨테이너 동작이다.
 type Runtime interface {
-	// Check는 런타임에 접근할 수 있는지 확인하고 로컬 이미지의 ID를 반환한다.
-	Check(ctx context.Context, image string) (string, error)
+	// Check는 런타임에 접근할 수 있는지 확인하고 로컬 이미지와 네트워크의 ID를 반환한다.
+	// network가 비어 있으면 기본 네트워크를 쓴다.
+	Check(ctx context.Context, image, network string) (Target, error)
 	// Create는 컨테이너 ID를 반환한다. 생성 여부를 알 수 없으면 ErrCreateUncertain을 감싼다.
 	Create(ctx context.Context, spec Spec) (string, error)
 	Start(ctx context.Context, id string) error
@@ -41,12 +42,22 @@ type Run struct {
 	Name string
 }
 
+// Target은 이름 대신 쓸 이미지와 네트워크의 ID다.
+type Target struct {
+	ImageID string
+	// NetworkID가 비어 있으면 기본 네트워크를 쓴다.
+	NetworkID string
+}
+
 // Spec은 컨테이너 생성 조건이다.
 type Spec struct {
 	Run    Run
 	Image  string
 	Port   int
 	Limits Limits
+	// Network와 EnvFile은 비어 있으면 쓰지 않는다.
+	Network string
+	EnvFile string
 }
 
 // State는 시작 요청 이후의 컨테이너 상태다.
@@ -65,6 +76,9 @@ type Config struct {
 	Port   int
 	Path   string
 	Limits Limits
+	// Network와 EnvFile은 비어 있으면 쓰지 않는다.
+	Network string
+	EnvFile string
 	// MaxWait는 시작 요청이 정상 반환한 뒤부터 센다.
 	MaxWait time.Duration
 }
@@ -131,7 +145,14 @@ func Startup(ctx context.Context, runtime Runtime, cfg Config) (result StartupRe
 		}
 	}()
 
-	id, err := runtime.Create(ctx, Spec{Run: run, Image: cfg.Image, Port: cfg.Port, Limits: cfg.Limits})
+	id, err := runtime.Create(ctx, Spec{
+		Run:     run,
+		Image:   cfg.Image,
+		Port:    cfg.Port,
+		Limits:  cfg.Limits,
+		Network: cfg.Network,
+		EnvFile: cfg.EnvFile,
+	})
 	if err != nil {
 		uncertain = errors.Is(err, ErrCreateUncertain)
 		return StartupResult{}, fmt.Errorf("create container: %w", err)

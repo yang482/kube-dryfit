@@ -27,20 +27,27 @@ type fakeRuntime struct {
 	created       Run
 	images        []string
 	limits        Limits
+	network       string
+	envFile       string
 	removed       []Run
 	uncertain     bool
 	removeCtxErr  error
 	removeHasTime bool
 }
 
-func (f *fakeRuntime) Check(context.Context, string) (string, error) {
-	return "sha256:sample", f.checkErr
+func (f *fakeRuntime) Check(_ context.Context, _, network string) (Target, error) {
+	target := Target{ImageID: "sha256:sample"}
+	if network != "" {
+		target.NetworkID = network + "-id"
+	}
+	return target, f.checkErr
 }
 
 func (f *fakeRuntime) Create(_ context.Context, spec Spec) (string, error) {
 	f.created = spec.Run
 	f.images = append(f.images, spec.Image)
 	f.limits = spec.Limits
+	f.network, f.envFile = spec.Network, spec.EnvFile
 	return "container-id", f.createErr
 }
 

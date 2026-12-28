@@ -7,7 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -26,7 +28,8 @@ const (
 	defaultMaxWait = 120 * time.Second
 
 	usage = "usage: kube-dryfit measure --image IMAGE --port PORT --path PATH\n" +
-		"       [--cpu LIMIT|none] [--memory LIMIT|none] [--runs N] [--max-wait DURATION]"
+		"       [--cpu LIMIT|none] [--memory LIMIT|none] [--network NAME] [--env-file FILE]\n" +
+		"       [--runs N] [--max-wait DURATION]"
 )
 
 type options struct {
@@ -118,6 +121,14 @@ func parseArgs(args []string) (options, error) {
 	}
 	limitVar("cpu", &cfg.Limits.MilliCPU, parseCPU)
 	limitVar("memory", &cfg.Limits.MemoryBytes, parseMemory)
+	flags.Func("network", "", func(value string) error {
+		cfg.Network = value
+		return checkNetwork(value)
+	})
+	flags.Func("env-file", "", func(value string) error {
+		cfg.EnvFile = value
+		return checkEnvFile(value)
+	})
 	flags.IntVar(&opts.runs, "runs", defaultRuns, "")
 	flags.DurationVar(&cfg.MaxWait, "max-wait", defaultMaxWait, "")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -145,6 +156,46 @@ func parseArgs(args []string) (options, error) {
 		return options{}, fmt.Errorf("invalid --path: %w", err)
 	}
 	return opts, nil
+}
+
+// checkNetwork는 루프백 포트를 연결할 수 없는 네트워크 모드를 거절한다.
+// 사용자가 만든 네트워크의 종류는 런타임이 확인한다.
+func checkNetwork(name string) error {
+	switch {
+	case name == "":
+		return errors.New("network name is empty")
+	case strings.HasPrefix(name, "-"):
+		return errors.New("network name must not start with -")
+	case name == "host", name == "none", strings.HasPrefix(name, "container:"):
+		return errors.New("ports cannot be published on this network; use a bridge network")
+	default:
+		return nil
+	}
+}
+
+// checkEnvFile은 파일을 읽을 수 있는지만 확인한다. 내용은 해석하지 않는다.
+func checkEnvFile(path string) error {
+	info, err := os.Stat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		// 파이프처럼 한 번만 읽을 수 있는 파일은 회차마다 다시 읽을 수 없다.
+		return errors.New("not a regular file")
+	}
+	if err == nil {
+		var file *os.File
+		if file, err = os.Open(path); err == nil {
+			file.Close()
+		}
+	}
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, fs.ErrNotExist):
+		return errors.New("file does not exist")
+	case errors.Is(err, fs.ErrPermission):
+		return errors.New("permission denied")
+	default:
+		return errors.New("file cannot be read")
+	}
 }
 
 func describe(result measure.StartupResult) string {

@@ -23,6 +23,8 @@ go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /re
 |---|---|---|
 | `--cpu` | 지정 안 함 | CPU 제한. `500m`이나 `0.5`, 제한이 없으면 `none` |
 | `--memory` | 지정 안 함 | 메모리 제한. `768Mi`나 `1Gi`, 제한이 없으면 `none`. 스왑은 쓰지 않음 |
+| `--network` | Docker 기본 네트워크 | 이미 만들어 둔 bridge 네트워크. `host`, `none`, `--internal` 네트워크는 지원하지 않음 |
+| `--env-file` | 없음 | 테스트용 환경 변수 파일. 내용은 출력하지 않음 |
 | `--runs` | `3` | 측정 횟수. 1~100 |
 | `--max-wait` | `120s` | 회차마다 앱이 준비되기를 기다릴 최대 시간 |
 

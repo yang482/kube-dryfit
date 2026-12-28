@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +30,13 @@ func TestParseArgs(t *testing.T) {
 		MilliCPU:    measure.Limit{Specified: true, Value: 500},
 		MemoryBytes: measure.Limit{Specified: true},
 	}
+	directory := t.TempDir()
+	envFile := filepath.Join(directory, "test.env")
+	if err := os.WriteFile(envFile, []byte("A=value\n"), 0o600); err != nil {
+		t.Fatalf("write env file: %v", err)
+	}
+	environment := want
+	environment.config.Network, environment.config.EnvFile = "test", envFile
 	oneRun := want
 	oneRun.runs = 1
 
@@ -42,6 +51,15 @@ func TestParseArgs(t *testing.T) {
 		{name: "limits", args: with("--cpu", "500m", "--memory", "none"), want: limited},
 		{name: "invalid cpu", args: with("--cpu", "half"), wantErr: true},
 		{name: "invalid memory", args: with("--memory", "768M"), wantErr: true},
+		{name: "environment", args: with("--network", "test", "--env-file", envFile), want: environment},
+		{name: "host network", args: with("--network", "host"), wantErr: true},
+		{name: "no network", args: with("--network", "none"), wantErr: true},
+		{name: "container network", args: with("--network", "container:other"), wantErr: true},
+		{name: "empty network", args: with("--network", ""), wantErr: true},
+		{name: "network looks like option", args: with("--network=--help"), wantErr: true},
+		{name: "missing env file", args: with("--env-file", envFile+".missing"), wantErr: true},
+		{name: "env file is a directory", args: with("--env-file", directory), wantErr: true},
+		{name: "empty env file name", args: with("--env-file", ""), wantErr: true},
 		{name: "one run", args: with("--runs", "1"), want: oneRun},
 		{name: "zero runs", args: with("--runs", "0"), wantErr: true},
 		{name: "negative runs", args: with("--runs", "-1"), wantErr: true},
@@ -160,9 +178,9 @@ type cancelledRuntime struct {
 	cancel context.CancelFunc
 }
 
-func (r cancelledRuntime) Check(ctx context.Context, _ string) (string, error) {
+func (r cancelledRuntime) Check(ctx context.Context, _, _ string) (measure.Target, error) {
 	r.cancel()
-	return "", ctx.Err()
+	return measure.Target{}, ctx.Err()
 }
 
 func TestRunInterrupted(t *testing.T) {

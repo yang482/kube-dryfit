@@ -38,6 +38,8 @@ const (
 // Client는 docker 명령을 실행하는 measure.Runtime 구현이다.
 type Client struct {
 	run func(ctx context.Context, args ...string) (string, error)
+	// hideStderr는 docker의 오류 원문에 환경 변수 파일의 내용이 섞일 수 있음을 뜻한다.
+	hideStderr bool
 }
 
 var _ measure.Runtime = (*Client)(nil)
@@ -53,10 +55,21 @@ type commandError struct {
 	stderr  string
 	// notStarted는 docker 프로세스를 시작하지도 못했음을 뜻한다.
 	notStarted bool
-	err        error
+	// hidden이면 stderr 대신 reason만 표시한다.
+	hidden bool
+	// reason은 미리 정해 둔 문구이며 docker의 출력을 담지 않는다. 원인을 모르면 비어 있다.
+	reason string
+	err    error
 }
 
 func (e *commandError) Error() string {
+	if e.hidden && e.stderr != "" {
+		reason := e.reason
+		if reason == "" {
+			reason = "docker output is hidden because --env-file is used"
+		}
+		return fmt.Sprintf("docker %s: %v: %s", e.command, e.err, reason)
+	}
 	if e.stderr == "" {
 		return fmt.Sprintf("docker %s: %v", e.command, e.err)
 	}
@@ -84,34 +97,77 @@ func runDocker(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(stdout.String()), nil
 }
 
+// execute는 docker 명령을 실행하고, 필요하면 오류에서 docker의 출력을 숨긴다.
+func (c *Client) execute(ctx context.Context, args ...string) (string, error) {
+	output, err := c.run(ctx, args...)
+	var commandErr *commandError
+	if c.hideStderr && errors.As(err, &commandErr) {
+		commandErr.hidden = true
+	}
+	return output, err
+}
+
 // command는 docker 명령을 기한 안에 실행한다. ctx의 취소와 더 짧은 기한도 따른다.
 func (c *Client) command(ctx context.Context, args ...string) (string, error) {
 	commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
 
-	output, err := c.run(commandCtx, args...)
+	output, err := c.execute(commandCtx, args...)
 	if err != nil && ctx.Err() == nil && commandCtx.Err() != nil {
 		return "", fmt.Errorf("no response within %s: %w", commandTimeout, err)
 	}
 	return output, err
 }
 
-// Check는 로컬 데몬에 연결되는지 확인하고 로컬 이미지의 ID를 반환한다. 이미지를 내려받지 않는다.
-func (c *Client) Check(ctx context.Context, image string) (string, error) {
+// Check는 로컬 데몬에 연결되는지 확인하고 로컬 이미지와 네트워크의 ID를 반환한다.
+// 이미지를 내려받거나 네트워크를 만들지 않는다.
+func (c *Client) Check(ctx context.Context, image, network string) (measure.Target, error) {
 	if err := c.checkEndpoint(ctx); err != nil {
-		return "", err
+		return measure.Target{}, err
 	}
 	if _, err := c.command(ctx, "version", "--format", "{{.Server.Version}}"); err != nil {
-		return "", fmt.Errorf("connect to docker daemon: %w", err)
+		return measure.Target{}, fmt.Errorf("connect to docker daemon: %w", err)
 	}
 	id, err := c.command(ctx, "image", "inspect", "--format", "{{.Id}}", image)
 	if err != nil {
-		return "", fmt.Errorf("find local image %q: %w", image, err)
+		return measure.Target{}, fmt.Errorf("find local image %q: %w", image, err)
 	}
 	if id == "" {
-		return "", fmt.Errorf("find local image %q: docker returned no image id", image)
+		return measure.Target{}, fmt.Errorf("find local image %q: docker returned no image id", image)
 	}
-	return id, nil
+	target := measure.Target{ImageID: id}
+	if network != "" {
+		if target.NetworkID, err = c.findNetwork(ctx, network); err != nil {
+			return measure.Target{}, fmt.Errorf("find network %q: %w", network, err)
+		}
+	}
+	return target, nil
+}
+
+// findNetwork는 루프백 포트를 연결할 수 있는 네트워크인지 확인하고 ID를 반환한다.
+func (c *Client) findNetwork(ctx context.Context, name string) (string, error) {
+	output, err := c.command(ctx, "network", "inspect",
+		"--format", `{"id":{{json .Id}},"driver":{{json .Driver}},"internal":{{json .Internal}}}`, name)
+	if err != nil {
+		return "", err
+	}
+	var network struct {
+		ID       string `json:"id"`
+		Driver   string `json:"driver"`
+		Internal bool   `json:"internal"`
+	}
+	if err := json.Unmarshal([]byte(output), &network); err != nil {
+		return "", fmt.Errorf("parse network: %w", err)
+	}
+	switch {
+	case network.ID == "":
+		return "", errors.New("docker returned no network id")
+	case network.Driver != "bridge":
+		return "", fmt.Errorf("driver %q is not supported: use a bridge network", network.Driver)
+	case network.Internal:
+		return "", errors.New("internal networks are not supported: docker does not publish their ports")
+	}
+	return network.ID, nil
 }
 
 // checkEndpoint는 로컬 소켓이나 파이프로 연결하는지 확인한다.
@@ -144,6 +200,10 @@ func localEndpoint(host string) bool {
 
 // Create는 컨테이너 포트를 호스트의 루프백 임시 포트에 연결해 컨테이너를 만든다.
 func (c *Client) Create(ctx context.Context, spec measure.Spec) (string, error) {
+	if spec.EnvFile != "" {
+		// 컨테이너에 환경 변수가 남아 있으므로 이후 명령의 오류도 숨긴다.
+		c.hideStderr = true
+	}
 	args := []string{"create",
 		"--pull", "never",
 		"--name", spec.Run.Name,
@@ -152,6 +212,12 @@ func (c *Client) Create(ctx context.Context, spec measure.Spec) (string, error) 
 		"--publish", loopback + "::" + strconv.Itoa(spec.Port),
 	}
 	args = append(args, limitArgs(spec.Limits)...)
+	if spec.Network != "" {
+		args = append(args, "--network", spec.Network)
+	}
+	if spec.EnvFile != "" {
+		args = append(args, "--env-file", spec.EnvFile)
+	}
 	id, err := c.command(ctx, append(args, spec.Image)...)
 	if err != nil {
 		if createRejected(err, spec.Run.Name) {
@@ -189,18 +255,29 @@ func createRejected(err error, name string) bool {
 	if commandErr.notStarted {
 		return true
 	}
-	stderr := strings.ToLower(commandErr.stderr) // docker 버전에 따라 첫 글자의 대소문자가 다르다.
-	for _, reason := range []string{
-		`conflict. the container name "/` + name + `" is already in use`,
-		"no such image: ",
-		"range of cpus is from ",
-		"minimum memory limit allowed is ",
-	} {
-		if strings.Contains(stderr, "error response from daemon: "+reason) {
-			return true
-		}
+	commandErr.reason = rejectionReason(commandErr.stderr, name)
+	return commandErr.reason != ""
+}
+
+// rejectionReason은 docker의 출력 대신 표시할 문구를 고른다. 모르는 오류면 비어 있다.
+func rejectionReason(stderr, name string) string {
+	stderr = strings.ToLower(stderr) // docker 버전에 따라 첫 글자의 대소문자가 다르다.
+	const daemon = "error response from daemon: "
+	switch {
+	// docker 명령은 생성 요청을 보내기 전에 파일을 읽는다.
+	case strings.HasPrefix(stderr, "docker: --env-file: "), strings.HasPrefix(stderr, "invalid env file ("):
+		return "the env file could not be read or has an invalid format"
+	case strings.Contains(stderr, daemon+`conflict. the container name "/`+name+`" is already in use`):
+		return "the container name is already in use"
+	case strings.Contains(stderr, daemon+"no such image: "):
+		return "the image no longer exists"
+	case strings.Contains(stderr, daemon+"range of cpus is from "):
+		return "the cpu limit is out of the range this machine supports"
+	case strings.Contains(stderr, daemon+"minimum memory limit allowed is "):
+		return "the memory limit is too low"
+	default:
+		return ""
 	}
-	return false
 }
 
 // Start는 컨테이너를 시작한다.
@@ -265,7 +342,7 @@ func (c *Client) Inspect(ctx context.Context, id string, port int) (measure.Stat
 // Wait는 컨테이너가 종료될 때까지 기다려 종료 코드를 반환한다.
 // 앱이 실행되는 동안 계속 기다려야 하므로 명령 기한 없이 ctx만 따른다.
 func (c *Client) Wait(ctx context.Context, id string) (int, error) {
-	output, err := c.run(ctx, "wait", id)
+	output, err := c.execute(ctx, "wait", id)
 	if err != nil {
 		return 0, err
 	}
