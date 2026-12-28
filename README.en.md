@@ -8,7 +8,7 @@ kube-dryfit is an offline CLI, currently under development, that runs your app b
 
 ## Run it from source
 
-Development is based on Go 1.27.5, as specified in [go.mod](go.mod). Measuring requires the `docker` CLI and a local Docker daemon. The example below uses the sample app in this repository. Building its image pulls the `golang` image if you do not have it locally.
+Development is based on Go 1.27.5, as specified in [go.mod](go.mod). Measuring requires the `docker` CLI and a local Docker daemon; remote daemons are not supported. The example below uses the sample app in this repository. Building its image pulls the `golang` image if you do not have it locally.
 
 From the repository root, in a macOS terminal or Windows PowerShell:
 

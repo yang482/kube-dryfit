@@ -42,35 +42,165 @@ func TestCreateArguments(t *testing.T) {
 }
 
 func TestCreateUncertain(t *testing.T) {
+	failed := func(stderr string) error {
+		return &commandError{command: "create", stderr: stderr, err: errors.New("exit status 1")}
+	}
 	tests := []struct {
-		name      string
-		cancelled bool
-		output    string
-		err       error
-		want      bool
+		name string
+		err  error
+		want bool
 	}{
-		{name: "rejected", err: errors.New("name conflict")},
-		{name: "cancelled", cancelled: true, err: context.Canceled, want: true},
+		{name: "not started", err: &commandError{command: "create", notStarted: true, err: errors.New("not found")}},
+		{name: "name conflict", err: failed(`Error response from daemon: Conflict. The container name "/kube-dryfit-abc123" is already in use by container "other".`)},
+		{name: "missing image", err: failed("Error response from daemon: No such image: api:local")},
+		{name: "other name conflict", err: failed(`Error response from daemon: Conflict. The container name "/other" is already in use by container "x".`), want: true},
+		{name: "unknown daemon error", err: failed("Error response from daemon: something failed"), want: true},
+		{name: "changed wording", err: failed("Error response from daemon: name already taken"), want: true},
+		{name: "connection lost", err: failed("error during connect: EOF"), want: true},
+		{name: "cancelled", err: &commandError{command: "create", err: context.Canceled}, want: true},
 		{name: "no id", want: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			client := &Client{run: func(context.Context, ...string) (string, error) {
-				if tt.cancelled {
-					cancel()
-				}
-				return tt.output, tt.err
-			}}
-			_, err := client.Create(ctx, measure.Spec{Run: testRun, Image: "api:local", Port: 8080})
+			client := &Client{run: func(context.Context, ...string) (string, error) { return "", tt.err }}
+			_, err := client.Create(t.Context(), measure.Spec{Run: testRun, Image: "api:local", Port: 8080})
 			if err == nil {
 				t.Fatal("Create() error = nil, want an error")
 			}
 			if got := errors.Is(err, measure.ErrCreateUncertain); got != tt.want {
 				t.Errorf("uncertain = %v, want %v (error: %v)", got, tt.want, err)
 			}
+		})
+	}
+}
+
+func TestRunDockerNotStarted(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// 이미 취소됐으므로 docker가 설치돼 있어도 실행하지 않는다.
+	_, err := runDocker(ctx, "version")
+	var commandErr *commandError
+	if !errors.As(err, &commandErr) || !commandErr.notStarted {
+		t.Errorf("runDocker() error = %v, want a command that was not started", err)
+	}
+}
+
+func TestLocalEndpoint(t *testing.T) {
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{host: "unix:///var/run/docker.sock", want: true},
+		{host: "npipe:////./pipe/docker_engine", want: true},
+		{host: "npipe:////server/pipe/docker_engine"},
+		{host: "npipe:////./pipe/"},
+		{host: "unix://docker.sock"},
+		{host: "unix:///"},
+		{host: "tcp://127.0.0.1:2375"},
+		{host: "ssh://user@192.0.2.1"},
+		{host: "/var/run/docker.sock"},
+		{host: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.host, func(t *testing.T) {
+			if got := localEndpoint(tt.host); got != tt.want {
+				t.Errorf("localEndpoint(%q) = %v, want %v", tt.host, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUnsupportedEndpointStopsBeforeCreate(t *testing.T) {
+	tests := []struct {
+		name string
+		host string
+		err  error
+	}{
+		{name: "tcp", host: "tcp://192.0.2.1:2375"},
+		{name: "ssh", host: "ssh://user@192.0.2.1"},
+		{name: "empty"},
+		{name: "lookup failed", err: errors.New("context not found")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var commands []string
+			client := &Client{run: func(_ context.Context, args ...string) (string, error) {
+				commands = append(commands, strings.Join(args[:2], " "))
+				return tt.host, tt.err
+			}}
+			_, err := measure.Startup(t.Context(), client, measure.Config{
+				Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second,
+			})
+			if err == nil {
+				t.Fatal("Startup() error = nil, want an error")
+			}
+			if strings.Contains(err.Error(), "192.0.2.1") {
+				t.Errorf("Startup() error = %v, want no address", err)
+			}
+			if want := []string{"context inspect"}; !slices.Equal(commands, want) {
+				t.Errorf("docker commands = %q, want %q", commands, want)
+			}
+		})
+	}
+}
+
+func TestCommandTimeout(t *testing.T) {
+	const longWait = 3 * commandTimeout
+	// unresponsive는 앞의 명령에는 답하고 지정한 명령에만 응답하지 않는다.
+	unresponsive := func(command string) *Client {
+		return &Client{run: func(ctx context.Context, args ...string) (string, error) {
+			if !strings.HasPrefix(strings.Join(args, " "), command) {
+				return "unix:///var/run/docker.sock", nil
+			}
+			<-ctx.Done()
+			return "", &commandError{command: args[0], err: ctx.Err()}
+		}}
+	}
+	check := func(ctx context.Context, c *Client) error { return c.Check(ctx, "api:local") }
+	tests := []struct {
+		command string
+		call    func(context.Context, *Client) error
+		want    time.Duration
+	}{
+		{command: "context inspect", call: check, want: commandTimeout},
+		{command: "version", call: check, want: commandTimeout},
+		{command: "image inspect", call: check, want: commandTimeout},
+		{command: "create", want: commandTimeout, call: func(ctx context.Context, c *Client) error {
+			_, err := c.Create(ctx, measure.Spec{Run: testRun, Image: "api:local", Port: 8080})
+			if !errors.Is(err, measure.ErrCreateUncertain) {
+				t.Errorf("Create() error = %v, want %v", err, measure.ErrCreateUncertain)
+			}
+			return err
+		}},
+		{command: "start", want: commandTimeout, call: func(ctx context.Context, c *Client) error {
+			return c.Start(ctx, "full-id")
+		}},
+		{command: "container inspect", want: commandTimeout, call: func(ctx context.Context, c *Client) error {
+			_, err := c.Inspect(ctx, "full-id", 8080)
+			return err
+		}},
+		{command: "wait", want: longWait, call: func(ctx context.Context, c *Client) error {
+			_, err := c.Wait(ctx, "full-id")
+			return err
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.command, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), longWait)
+				defer cancel()
+				start := time.Now()
+				if err := tt.call(ctx, unresponsive(tt.command)); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("error = %v, want %v", err, context.DeadlineExceeded)
+				}
+				if elapsed := time.Since(start); elapsed != tt.want {
+					t.Errorf("elapsed = %v, want %v", elapsed, tt.want)
+				}
+			})
 		})
 	}
 }
@@ -153,8 +283,9 @@ func TestRemove(t *testing.T) {
 		{name: "owned", container: ownedContainer, wantRemoved: true},
 		{name: "not created"},
 		{
-			name:      "different name",
+			name:      "renamed",
 			container: strings.Replace(ownedContainer, "/kube-dryfit-abc123", "/other", 1),
+			wantErr:   true,
 		},
 		{
 			name:      "different run",
@@ -197,6 +328,69 @@ func TestRemove(t *testing.T) {
 				}
 				if !slices.Equal(daemon.removed, want) {
 					t.Errorf("removed = %q, want %q", daemon.removed, want)
+				}
+				if elapsed := time.Since(start); elapsed != tt.wantElapsed {
+					t.Errorf("elapsed = %v, want %v", elapsed, tt.wantElapsed)
+				}
+			})
+		})
+	}
+}
+
+// 생성 요청의 응답을 받지 못한 뒤 컨테이너가 뒤늦게 나타나도 지워야 한다.
+func TestStartupRemovesContainerCreatedLate(t *testing.T) {
+	const appearsAfter = 2 * time.Second
+	tests := []struct {
+		name        string
+		hang        bool
+		stderr      string
+		wantRemoved bool
+		wantElapsed time.Duration
+	}{
+		{name: "connection lost", stderr: "error during connect: EOF", wantRemoved: true, wantElapsed: appearsAfter},
+		{name: "create timed out", hang: true, wantRemoved: true, wantElapsed: commandTimeout + appearsAfter},
+		{name: "missing image", stderr: "Error response from daemon: No such image: api:local"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				daemon := &fakeDaemon{}
+				client := &Client{run: func(ctx context.Context, args ...string) (string, error) {
+					switch args[0] {
+					case "context":
+						return "unix:///var/run/docker.sock", nil
+					case "version", "image":
+						return "ok", nil
+					case "create":
+						if tt.hang {
+							<-ctx.Done()
+						}
+						if tt.wantRemoved {
+							name := args[slices.Index(args, "--name")+1]
+							id := strings.TrimPrefix(name, "kube-dryfit-")
+							daemon.container = strings.ReplaceAll(ownedContainer, "abc123", id)
+							daemon.appearsAt = time.Now().Add(appearsAfter)
+						}
+						return "", &commandError{command: "create", stderr: tt.stderr, err: errors.New("exit status 1")}
+					default:
+						return daemon.run(ctx, args...)
+					}
+				}}
+
+				start := time.Now()
+				_, err := measure.Startup(t.Context(), client, measure.Config{
+					Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second,
+				})
+				if err == nil {
+					t.Error("Startup() error = nil, want an error")
+				}
+				var cleanupErr *measure.CleanupError
+				if errors.As(err, &cleanupErr) {
+					t.Errorf("Startup() error = %v, want no cleanup error", err)
+				}
+				if removed := len(daemon.removed) == 1; removed != tt.wantRemoved {
+					t.Errorf("removed = %q, want removed %v", daemon.removed, tt.wantRemoved)
 				}
 				if elapsed := time.Since(start); elapsed != tt.wantElapsed {
 					t.Errorf("elapsed = %v, want %v", elapsed, tt.wantElapsed)

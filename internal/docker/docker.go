@@ -22,6 +22,8 @@ const (
 
 	loopback = "127.0.0.1"
 
+	// commandTimeout은 wait를 제외한 docker 명령 하나의 기한이다.
+	commandTimeout = 30 * time.Second
 	// 취소된 명령의 출력이 닫히기를 기다리는 시간이다.
 	commandWaitDelay = time.Second
 	removeInterval   = 250 * time.Millisecond
@@ -48,7 +50,9 @@ func New() *Client {
 type commandError struct {
 	command string
 	stderr  string
-	err     error
+	// notStarted는 docker 프로세스를 시작하지도 못했음을 뜻한다.
+	notStarted bool
+	err        error
 }
 
 func (e *commandError) Error() string {
@@ -67,7 +71,10 @@ func runDocker(ctx context.Context, args ...string) (string, error) {
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = commandWaitDelay
 
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		return "", &commandError{command: args[0], notStarted: true, err: err}
+	}
+	if err := cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
@@ -76,20 +83,63 @@ func runDocker(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-// Check는 데몬에 연결되고 이미지가 로컬에 있는지 확인한다. 이미지를 내려받지 않는다.
+// command는 docker 명령을 기한 안에 실행한다. ctx의 취소와 더 짧은 기한도 따른다.
+func (c *Client) command(ctx context.Context, args ...string) (string, error) {
+	commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+
+	output, err := c.run(commandCtx, args...)
+	if err != nil && ctx.Err() == nil && commandCtx.Err() != nil {
+		return "", fmt.Errorf("no response within %s: %w", commandTimeout, err)
+	}
+	return output, err
+}
+
+// Check는 로컬 데몬에 연결되고 이미지가 로컬에 있는지 확인한다. 이미지를 내려받지 않는다.
 func (c *Client) Check(ctx context.Context, image string) error {
-	if _, err := c.run(ctx, "version", "--format", "{{.Server.Version}}"); err != nil {
+	if err := c.checkEndpoint(ctx); err != nil {
+		return err
+	}
+	if _, err := c.command(ctx, "version", "--format", "{{.Server.Version}}"); err != nil {
 		return fmt.Errorf("connect to docker daemon: %w", err)
 	}
-	if _, err := c.run(ctx, "image", "inspect", "--format", "{{.Id}}", image); err != nil {
+	if _, err := c.command(ctx, "image", "inspect", "--format", "{{.Id}}", image); err != nil {
 		return fmt.Errorf("find local image %q: %w", image, err)
 	}
 	return nil
 }
 
+// checkEndpoint는 로컬 소켓이나 파이프로 연결하는지 확인한다.
+// 원격 데몬이면 앱은 다른 장비에서 실행되고 HTTP 요청은 이 장비로 가기 때문이다.
+// 환경 변수와 컨텍스트의 우선순위는 docker 명령에 맡긴다.
+func (c *Client) checkEndpoint(ctx context.Context) error {
+	host, err := c.command(ctx, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	if err != nil {
+		return fmt.Errorf("find docker endpoint: %w", err)
+	}
+	if !localEndpoint(host) {
+		// 주소에 사용자 이름 등이 있을 수 있으므로 연결 방식만 알린다.
+		scheme, _, found := strings.Cut(host, "://")
+		if !found {
+			scheme = "unknown"
+		}
+		return fmt.Errorf("docker endpoint type %q is not supported: use a local unix socket or named pipe", scheme)
+	}
+	return nil
+}
+
+func localEndpoint(host string) bool {
+	for _, prefix := range []string{"unix:///", "npipe:////./pipe/"} {
+		if path, found := strings.CutPrefix(host, prefix); found {
+			return path != ""
+		}
+	}
+	return false
+}
+
 // Create는 컨테이너 포트를 호스트의 루프백 임시 포트에 연결해 컨테이너를 만든다.
 func (c *Client) Create(ctx context.Context, spec measure.Spec) (string, error) {
-	id, err := c.run(ctx, "create",
+	id, err := c.command(ctx, "create",
 		"--pull", "never",
 		"--name", spec.Run.Name,
 		"--label", labelManaged+"=true",
@@ -98,10 +148,10 @@ func (c *Client) Create(ctx context.Context, spec measure.Spec) (string, error) 
 		spec.Image,
 	)
 	if err != nil {
-		if ctx.Err() != nil || interrupted(err) {
-			return "", fmt.Errorf("%w: %w", measure.ErrCreateUncertain, err)
+		if createRejected(err, spec.Run.Name) {
+			return "", err
 		}
-		return "", err
+		return "", fmt.Errorf("%w: %w", measure.ErrCreateUncertain, err)
 	}
 	if id == "" {
 		return "", fmt.Errorf("%w: docker returned no container id", measure.ErrCreateUncertain)
@@ -109,20 +159,30 @@ func (c *Client) Create(ctx context.Context, spec measure.Spec) (string, error) 
 	return id, nil
 }
 
-// interrupted는 docker 명령이 신호로 끝났는지 확인한다.
-// 터미널의 Ctrl+C는 docker 명령에도 전달돼 ctx가 취소되기 전에 명령이 먼저 끝날 수 있다.
-func interrupted(err error) bool {
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) {
+// createRejected는 컨테이너가 만들어지지 않았다는 근거가 분명한지 확인한다.
+// 아는 문구가 아니면 거짓이므로, docker의 문구가 바뀌면 생성 여부를 더 오래 확인하게 된다.
+func createRejected(err error, name string) bool {
+	var commandErr *commandError
+	if !errors.As(err, &commandErr) {
 		return false
 	}
-	code := exitErr.ExitCode()
-	return code == -1 || code == 130 || code == 143
+	if commandErr.notStarted {
+		return true
+	}
+	for _, reason := range []string{
+		`Conflict. The container name "/` + name + `" is already in use`,
+		"No such image: ",
+	} {
+		if strings.Contains(commandErr.stderr, "Error response from daemon: "+reason) {
+			return true
+		}
+	}
+	return false
 }
 
 // Start는 컨테이너를 시작한다.
 func (c *Client) Start(ctx context.Context, id string) error {
-	_, err := c.run(ctx, "start", id)
+	_, err := c.command(ctx, "start", id)
 	return err
 }
 
@@ -141,7 +201,7 @@ type container struct {
 }
 
 func (c *Client) inspect(ctx context.Context, id string) (container, error) {
-	output, err := c.run(ctx, "container", "inspect", "--format", inspectFormat, id)
+	output, err := c.command(ctx, "container", "inspect", "--format", inspectFormat, id)
 	if err != nil {
 		return container{}, err
 	}
@@ -170,6 +230,7 @@ func (c *Client) Inspect(ctx context.Context, id string, port int) (measure.Stat
 }
 
 // Wait는 컨테이너가 종료될 때까지 기다려 종료 코드를 반환한다.
+// 앱이 실행되는 동안 계속 기다려야 하므로 명령 기한 없이 ctx만 따른다.
 func (c *Client) Wait(ctx context.Context, id string) (int, error) {
 	output, err := c.run(ctx, "wait", id)
 	if err != nil {
@@ -182,14 +243,20 @@ func (c *Client) Wait(ctx context.Context, id string) (int, error) {
 	return code, nil
 }
 
+// errRenamed는 이 회차의 라벨이 있는 컨테이너의 이름이 달라 지우지 않았음을 뜻한다.
+var errRenamed = errors.New("container was renamed and not removed")
+
 // Remove는 이름과 두 라벨이 모두 일치하는 컨테이너와 익명 볼륨을 지운다.
-// 실패하면 ctx의 기한까지 다시 시도한다. uncertain이면 컨테이너를 찾지 못해도 기한까지 확인하고,
+// 라벨만 일치하면 지우지 않고 바로 오류를 반환한다. 그 밖의 이유로 실패하면 ctx의 기한까지 다시 시도한다. uncertain이면 컨테이너를 찾지 못해도 기한까지 확인하고,
 // 끝내 찾지 못하면 뒤늦게 만들어질 가능성이 있으므로 오류를 반환한다.
 func (c *Client) Remove(ctx context.Context, run measure.Run, uncertain bool) error {
 	for {
 		removed, err := c.removeOwned(ctx, run)
 		if err == nil && (removed || !uncertain) {
 			return nil
+		}
+		if errors.Is(err, errRenamed) {
+			return err
 		}
 		if err == nil {
 			err = measure.ErrCreateUncertain
@@ -204,7 +271,7 @@ func (c *Client) Remove(ctx context.Context, run measure.Run, uncertain bool) er
 }
 
 func (c *Client) removeOwned(ctx context.Context, run measure.Run) (bool, error) {
-	output, err := c.run(ctx, "container", "ls", "--all", "--no-trunc", "--quiet",
+	output, err := c.command(ctx, "container", "ls", "--all", "--no-trunc", "--quiet",
 		"--filter", "label="+labelManaged+"=true",
 		"--filter", "label="+labelRunID+"="+run.ID,
 	)
@@ -218,20 +285,17 @@ func (c *Client) removeOwned(ctx context.Context, run measure.Run) (bool, error)
 		if err != nil {
 			return removed, err
 		}
-		if !owned(found, run) {
+		// 라벨은 생성 후 바뀌지 않으므로 다르면 다른 회차의 컨테이너다.
+		if found.Labels[labelManaged] != "true" || found.Labels[labelRunID] != run.ID {
 			continue
 		}
-		if _, err := c.run(ctx, "rm", "-f", "-v", found.ID); err != nil {
+		if strings.TrimPrefix(found.Name, "/") != run.Name {
+			return removed, fmt.Errorf("%w: id %s", errRenamed, found.ID)
+		}
+		if _, err := c.command(ctx, "rm", "-f", "-v", found.ID); err != nil {
 			return removed, err
 		}
 		removed = true
 	}
 	return removed, nil
-}
-
-func owned(found container, run measure.Run) bool {
-	return found.ID != "" &&
-		strings.TrimPrefix(found.Name, "/") == run.Name &&
-		found.Labels[labelManaged] == "true" &&
-		found.Labels[labelRunID] == run.ID
 }

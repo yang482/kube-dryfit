@@ -19,6 +19,8 @@ type fakeRuntime struct {
 	inspectErr error
 	removeErr  error
 	state      State
+	// inspectDelay 동안 ctx가 취소되면 조회 오류를 반환한다.
+	inspectDelay time.Duration
 	// wait가 없으면 측정이 끝날 때까지 실행 중인 앱으로 본다.
 	wait func(ctx context.Context) (int, error)
 
@@ -38,7 +40,12 @@ func (f *fakeRuntime) Create(_ context.Context, spec Spec) (string, error) {
 
 func (f *fakeRuntime) Start(context.Context, string) error { return f.startErr }
 
-func (f *fakeRuntime) Inspect(context.Context, string, int) (State, error) {
+func (f *fakeRuntime) Inspect(ctx context.Context, _ string, _ int) (State, error) {
+	select {
+	case <-time.After(f.inspectDelay):
+	case <-ctx.Done():
+		return State{}, ctx.Err()
+	}
 	state := f.state
 	if state.StartedAt.IsZero() {
 		state.StartedAt = time.Now()
@@ -138,6 +145,23 @@ func TestStartupTimesOut(t *testing.T) {
 	}
 	if result.Outcome != TimedOut || result.LastStatus != http.StatusServiceUnavailable {
 		t.Errorf("Startup() = %+v, want timeout with status 503", result)
+	}
+	runtime.assertRemoved(t)
+}
+
+// 상태 조회가 최대 대기 시간보다 오래 걸려도 도구 오류가 아니라 앱의 시간 초과로 기록한다.
+func TestStartupTimesOutDuringSlowInspect(t *testing.T) {
+	const maxWait = 50 * time.Millisecond
+	runtime := &fakeRuntime{inspectDelay: 4 * maxWait, state: startServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})}
+
+	result, err := Startup(t.Context(), runtime, testConfig(maxWait))
+	if err != nil {
+		t.Fatalf("Startup() error = %v", err)
+	}
+	if result.Outcome != TimedOut {
+		t.Errorf("Startup() = %+v, want timeout", result)
 	}
 	runtime.assertRemoved(t)
 }

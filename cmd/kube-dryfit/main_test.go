@@ -131,6 +131,34 @@ func TestExecuteUsage(t *testing.T) {
 	}
 }
 
+// cancelledRuntime은 이미지 확인 중에 중단된 상황을 재현한다. 다른 동작은 호출되지 않아야 한다.
+type cancelledRuntime struct {
+	measure.Runtime
+	cancel context.CancelFunc
+}
+
+func (r cancelledRuntime) Check(ctx context.Context, _ string) error {
+	r.cancel()
+	return ctx.Err()
+}
+
+func TestExecuteInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	args := []string{"measure", "--image", "api:local", "--port", "8080", "--path", "/ready"}
+
+	if got := execute(ctx, args, cancelledRuntime{cancel: cancel}, &stdout, &stderr); got != exitInterrupted {
+		t.Errorf("execute() = %d, want %d", got, exitInterrupted)
+	}
+	if !strings.Contains(stderr.String(), "interrupted;") || strings.Contains(stderr.String(), "error:") {
+		t.Errorf("stderr = %q, want only an interruption notice", stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", stdout.String())
+	}
+}
+
 func TestPrintResult(t *testing.T) {
 	tests := []struct {
 		name   string

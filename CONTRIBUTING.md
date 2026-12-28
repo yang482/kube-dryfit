@@ -19,9 +19,9 @@
 3. 저장소 루트에서 확인합니다.
 
    ```sh
-   go fmt ./...
-   go vet ./...
-   go test ./...
+   go fmt ./... ./testdata/sample-app
+   go vet ./... ./testdata/sample-app
+   go test ./... ./testdata/sample-app
    ```
 
 4. PR에 바꾼 이유, 확인한 방법, 확인하지 못한 환경을 적습니다.
@@ -60,9 +60,9 @@ Typos, documentation improvements, and clear bug fixes can go straight to a pull
 3. Run these from the repository root:
 
    ```sh
-   go fmt ./...
-   go vet ./...
-   go test ./...
+   go fmt ./... ./testdata/sample-app
+   go vet ./... ./testdata/sample-app
+   go test ./... ./testdata/sample-app
    ```
 
 4. In the pull request, explain why the change is needed, how you verified it, and which environments you could not test.

@@ -59,9 +59,10 @@ type State struct {
 
 // Config는 측정 대상과 최대 대기 시간이다.
 type Config struct {
-	Image   string
-	Port    int
-	Path    string
+	Image string
+	Port  int
+	Path  string
+	// MaxWait는 시작 요청이 정상 반환한 뒤부터 센다.
 	MaxWait time.Duration
 }
 

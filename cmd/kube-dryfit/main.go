@@ -59,10 +59,14 @@ func execute(ctx context.Context, args []string, runtime measure.Runtime, stdout
 	if result.ClockSuspect() {
 		fmt.Fprintln(stderr, "warning: container and host clocks may differ; check time synchronization and measure again")
 	}
-	if err != nil {
+	code := exitCode(ctx, result, err)
+	switch {
+	case code == exitInterrupted:
+		fmt.Fprintln(stderr, "interrupted; no measurement container was left behind")
+	case err != nil:
 		fmt.Fprintf(stderr, "error: %v\n", err)
 	}
-	return exitCode(ctx, result, err)
+	return code
 }
 
 // exitCode는 정리 실패를 중단 신호와 앱 준비 실패보다 먼저 확인한다.

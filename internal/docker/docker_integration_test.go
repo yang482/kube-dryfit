@@ -129,6 +129,100 @@ func TestIntegrationStartup(t *testing.T) {
 	}
 }
 
+// 별도의 docker 설정 디렉터리를 쓰므로 사용자의 컨텍스트를 바꾸지 않고, 주소에 연결하지도 않는다.
+func TestIntegrationEndpointSelection(t *testing.T) {
+	const (
+		local  = "unix:///var/run/docker.sock"
+		remote = "tcp://192.0.2.1:2375"
+	)
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	for name, host := range map[string]string{"test-local": local, "test-remote": remote} {
+		if output, err := exec.Command("docker", "context", "create", name, "--docker", "host="+host).CombinedOutput(); err != nil {
+			t.Fatalf("create context: %v\n%s", err, output)
+		}
+	}
+
+	tests := []struct {
+		name          string
+		host, context string
+		wantErr       bool
+	}{
+		{name: "default"},
+		{name: "local host", host: local},
+		{name: "remote host", host: remote, wantErr: true},
+		{name: "local context", context: "test-local"},
+		{name: "remote context", context: "test-remote", wantErr: true},
+		{name: "missing context", context: "test-missing", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// docker는 빈 값을 설정하지 않은 것으로 본다.
+			t.Setenv("DOCKER_HOST", tt.host)
+			t.Setenv("DOCKER_CONTEXT", tt.context)
+			if err := New().checkEndpoint(t.Context()); (err != nil) != tt.wantErr {
+				t.Errorf("checkEndpoint() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// 환경 변수의 우선순위를 가정하지 않고, 조회한 주소가 docker가 실제로 연결하는 주소인지 확인한다.
+func TestIntegrationEndpointMatchesConnection(t *testing.T) {
+	const (
+		fromContext = "unix:///nonexistent/from-context.sock"
+		fromHost    = "unix:///nonexistent/from-host.sock"
+	)
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	if output, err := exec.Command("docker", "context", "create", "test", "--docker", "host="+fromContext).CombinedOutput(); err != nil {
+		t.Fatalf("create context: %v\n%s", err, output)
+	}
+	t.Setenv("DOCKER_CONTEXT", "test")
+	t.Setenv("DOCKER_HOST", fromHost)
+
+	client := New()
+	inspected, err := client.run(t.Context(), "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	if err != nil {
+		t.Fatalf("inspect context: %v", err)
+	}
+	if inspected != fromContext && inspected != fromHost {
+		t.Fatalf("inspected endpoint = %q, want one of the test endpoints", inspected)
+	}
+	_, err = client.run(t.Context(), "version", "--format", "{{.Server.Version}}")
+	if err == nil || !strings.Contains(err.Error(), inspected) {
+		t.Errorf("docker version error = %v, want a failed connection to %s", err, inspected)
+	}
+}
+
+func TestIntegrationRenamedContainerIsReported(t *testing.T) {
+	image := buildSample(t, "SAMPLE_MODE=ready")
+	ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
+	defer cancel()
+	client := New()
+	id := fmt.Sprintf("rename-%d", time.Now().UnixNano())
+	run := measure.Run{ID: id, Name: "kube-dryfit-" + id}
+
+	container, err := client.Create(ctx, measure.Spec{Run: run, Image: image, Port: 8080})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := client.run(context.Background(), "rm", "-f", "-v", container); err != nil {
+			t.Errorf("remove renamed container: %v", err)
+		}
+	})
+	if _, err := client.run(ctx, "rename", container, run.Name+"-renamed"); err != nil {
+		t.Fatalf("rename container: %v", err)
+	}
+
+	if err := client.Remove(ctx, run, false); !errors.Is(err, errRenamed) {
+		t.Errorf("Remove() error = %v, want %v", err, errRenamed)
+	}
+	if _, err := client.run(ctx, "container", "inspect", "--format", "{{.Id}}", container); err != nil {
+		t.Errorf("renamed container was removed: %v", err)
+	}
+}
+
 func TestIntegrationInterruptRemovesContainer(t *testing.T) {
 	image := buildSample(t, "SAMPLE_MODE=unready")
 	ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
