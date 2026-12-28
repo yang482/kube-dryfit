@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yang482/kube-dryfit/internal/measure"
+	"github.com/yang482/kube-dryfit/internal/recommend"
 )
 
 const (
@@ -69,11 +70,17 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 	})
 	printSummary(stdout, report)
 
+	probe, reasons := recommend.Startup(report)
+	code := exitCode(ctx, report, len(reasons) > 0, err)
+	// 도구 오류나 중단으로 측정을 마치지 못했으면 추천 여부를 판단하지 않는다.
+	if code == exitOK || code == exitNotReady {
+		printRecommendation(stdout, probe, reasons)
+	}
+
 	if id := report.KeptID(); id != "" {
 		fmt.Fprintf(stderr, "kept stopped container %s\n  view logs: docker logs %s\n  remove:    docker rm -v %s\n", id, id, id)
 	}
 
-	code := exitCode(ctx, report, err)
 	switch {
 	case code == exitInterrupted:
 		fmt.Fprintln(stderr, "interrupted; no measurement container was left behind")
@@ -84,9 +91,8 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 }
 
 // exitCode는 정리 실패를 중단 신호와 앱 준비 실패보다 먼저 확인한다.
-func exitCode(ctx context.Context, report measure.Report, err error) int {
+func exitCode(ctx context.Context, report measure.Report, held bool, err error) int {
 	var cleanupErr *measure.CleanupError
-	_, usable := report.Stats()
 	switch {
 	case errors.As(err, &cleanupErr):
 		return exitError
@@ -97,7 +103,7 @@ func exitCode(ctx context.Context, report measure.Report, err error) int {
 		return exitInterrupted
 	case err != nil:
 		return exitError
-	case report.Failed() > 0 || !usable:
+	case held:
 		return exitNotReady
 	default:
 		return exitOK
@@ -249,9 +255,6 @@ func printSummary(w io.Writer, report measure.Report) {
 			seconds(stats.Min), seconds(stats.Median), seconds(stats.Max), stats.Samples)
 	} else {
 		fmt.Fprintln(w, "startup time: no usable samples")
-	}
-	if report.Failed() > 0 {
-		fmt.Fprintln(w, "check the port, path, and dependent services")
 	}
 }
 

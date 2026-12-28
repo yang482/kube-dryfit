@@ -33,7 +33,9 @@ kube-dryfit/
 │   │   ├── limits.go             # 자원 제한 입력과 표시
 │   │   ├── limits_test.go
 │   │   ├── measure.go
-│   │   └── measure_test.go
+│   │   ├── measure_test.go
+│   │   ├── recommendation.go     # 추천과 보류 사유 표시
+│   │   └── recommendation_test.go
 │   ├── docker/
 │   │   ├── docker.go
 │   │   ├── docker_test.go
@@ -48,7 +50,7 @@ kube-dryfit/
 │   │   ├── startup.go
 │   │   ├── startup_test.go
 │   │   └── shutdown.go           # 종료 측정 단계
-│   ├── recommend/                # 예정
+│   ├── recommend/
 │   │   ├── startup.go
 │   │   └── startup_test.go
 │   └── output/                   # 예정

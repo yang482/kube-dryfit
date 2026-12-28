@@ -4,7 +4,7 @@
 
 배포 전에 앱을 직접 실행해 Kubernetes 설정값을 정할 근거를 만드는 오프라인 CLI를 개발하고 있습니다. 첫 목표는 단일 컨테이너 HTTP 앱의 준비 시간을 측정해 `startupProbe` 설정 후보와 계산 근거를 제시하는 것입니다.
 
-**현재 초기 개발 단계로 자원 제한을 걸고 HTTP 준비 시간을 반복해서 재는 기능만 구현되어 있습니다.** 설정 추천, YAML 출력은 개발 예정입니다.
+**현재 초기 개발 단계로 HTTP 준비 시간을 반복해서 재고 `startupProbe` 설정 후보를 계산하는 기능까지 구현되어 있습니다.** YAML 출력은 개발 예정입니다.
 
 ## 개발 환경에서 실행 확인
 
@@ -14,10 +14,10 @@ macOS 터미널과 Windows PowerShell에서 저장소 루트로 이동한 뒤 �
 
 ```sh
 docker build -t sample-app:local testdata/sample-app
-go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /ready
+go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /ready --cpu 500m --memory 64Mi
 ```
 
-회차마다 새 컨테이너로 준비 시간을 재고, 개별 결과와 최솟값, 중앙값, 최댓값을 출력합니다. 측정에 사용한 컨테이너는 자동으로 정리합니다.
+회차마다 새 컨테이너로 준비 시간을 재고, 개별 결과와 최솟값, 중앙값, 최댓값을 출력합니다. 이어서 `startupProbe` 설정 후보와 계산 근거, 또는 추천을 보류한 이유를 보여줍니다. 추천을 받으려면 `--cpu`와 `--memory`를 지정하고 3회 이상 측정해야 합니다. 측정에 사용한 컨테이너는 자동으로 정리합니다.
 
 | 옵션 | 기본값 | 의미 |
 |---|---|---|

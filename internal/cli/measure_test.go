@@ -105,40 +105,26 @@ func TestParseArgsHelp(t *testing.T) {
 }
 
 func TestExitCode(t *testing.T) {
-	ready := readyResult(time.Second)
-	wrongMemory := ready
-	wrongMemory.MemoryUnconfirmed = true
-	exited := measure.StartupResult{Outcome: measure.Exited, ExitCode: 1}
-	suspect := measure.StartupResult{Outcome: measure.Ready, ReadyAfter: -time.Second, HostElapsed: time.Second}
 	cleanupErr := &measure.CleanupError{Container: "kube-dryfit-test", Err: errors.New("remove failed")}
+	kept := measure.Report{Runs: []measure.StartupResult{{Outcome: measure.Exited, KeptID: "kept-id"}}}
 	tests := []struct {
 		name        string
-		runs        []measure.StartupResult
+		report      measure.Report
+		held        bool
 		err         error
 		interrupted bool
 		want        int
 	}{
-		{name: "all ready", runs: []measure.StartupResult{ready, ready}, want: exitOK},
-		{name: "some exited", runs: []measure.StartupResult{ready, exited, ready}, want: exitNotReady},
-		{name: "timed out", runs: []measure.StartupResult{{Outcome: measure.TimedOut}}, want: exitNotReady},
-		{name: "some clocks suspect", runs: []measure.StartupResult{ready, suspect}, want: exitOK},
-		{name: "some limits mismatched", runs: []measure.StartupResult{ready, wrongMemory}, want: exitOK},
-		{name: "all limits mismatched", runs: []measure.StartupResult{wrongMemory}, want: exitNotReady},
-		{name: "all clocks suspect", runs: []measure.StartupResult{suspect}, want: exitNotReady},
-		{name: "runtime error", runs: []measure.StartupResult{ready}, err: errors.New("connection failed"), want: exitError},
-		{name: "interrupted", runs: []measure.StartupResult{exited}, err: context.Canceled, interrupted: true, want: exitInterrupted},
-		{name: "cleanup failed after exit", runs: []measure.StartupResult{exited}, err: cleanupErr, want: exitError},
+		{name: "recommended", want: exitOK},
+		{name: "held", held: true, want: exitNotReady},
+		{name: "runtime error", held: true, err: errors.New("connection failed"), want: exitError},
+		{name: "interrupted", held: true, err: context.Canceled, interrupted: true, want: exitInterrupted},
+		{name: "interrupted during last cleanup", interrupted: true, want: exitInterrupted},
+		{name: "interrupted after keeping", report: kept, held: true, interrupted: true, want: exitNotReady},
+		{name: "cleanup failed after exit", held: true, err: cleanupErr, want: exitError},
 		{
-			name:        "interrupted after keeping",
-			runs:        []measure.StartupResult{{Outcome: measure.Exited, KeptID: "kept-id"}},
-			interrupted: true,
-			want:        exitNotReady,
-		},
-		{
-			name:        "cleanup failed after interrupt",
-			err:         errors.Join(context.Canceled, cleanupErr),
-			interrupted: true,
-			want:        exitError,
+			name: "cleanup failed after interrupt", held: true,
+			err: errors.Join(context.Canceled, cleanupErr), interrupted: true, want: exitError,
 		},
 	}
 
@@ -149,7 +135,7 @@ func TestExitCode(t *testing.T) {
 			if tt.interrupted {
 				cancel()
 			}
-			if got := exitCode(ctx, measure.Report{Runs: tt.runs}, tt.err); got != tt.want {
+			if got := exitCode(ctx, tt.report, tt.held, tt.err); got != tt.want {
 				t.Errorf("exitCode() = %d, want %d", got, tt.want)
 			}
 		})
@@ -209,7 +195,7 @@ func TestRunInterrupted(t *testing.T) {
 		t.Errorf("stderr = %q, want only an interruption notice", stderr.String())
 	}
 	if stdout.Len() != 0 {
-		t.Errorf("stdout = %q, want empty", stdout.String())
+		t.Errorf("stdout = %q, want no result or recommendation", stdout.String())
 	}
 }
 
@@ -239,6 +225,9 @@ func TestRunKeepsFailedContainer(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "3 requested, 1 completed") {
 		t.Errorf("stdout = %q, want to stop after the first run", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "no startupProbe recommendation:") || strings.Contains(stdout.String(), "failureThreshold") {
+		t.Errorf("stdout = %q, want reasons without a candidate", stdout.String())
 	}
 }
 
@@ -290,8 +279,7 @@ func TestPrintSummary(t *testing.T) {
 			}},
 			want: "image: api:local (sha256:abc)\nrequested limits: cpu 500m, memory not specified\n" +
 				"runs: 5 requested, 3 completed, 2 ready, 1 failed\n" +
-				"startup time: min 8.20s, median 8.35s, max 8.50s (samples: 2)\n" +
-				"check the port, path, and dependent services\n",
+				"startup time: min 8.20s, median 8.35s, max 8.50s (samples: 2)\n",
 		},
 		{
 			name: "limit mismatch",
