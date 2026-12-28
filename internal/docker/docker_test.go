@@ -131,14 +131,14 @@ func TestUnsupportedEndpointStopsBeforeCreate(t *testing.T) {
 				commands = append(commands, strings.Join(args[:2], " "))
 				return tt.host, tt.err
 			}}
-			_, err := measure.Startup(t.Context(), client, measure.Config{
+			_, err := measure.Repeat(t.Context(), client, measure.Config{
 				Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second,
-			})
+			}, 1, func(int, measure.StartupResult) {})
 			if err == nil {
-				t.Fatal("Startup() error = nil, want an error")
+				t.Fatal("Repeat() error = nil, want an error")
 			}
 			if strings.Contains(err.Error(), "192.0.2.1") {
-				t.Errorf("Startup() error = %v, want no address", err)
+				t.Errorf("Repeat() error = %v, want no address", err)
 			}
 			if want := []string{"context inspect"}; !slices.Equal(commands, want) {
 				t.Errorf("docker commands = %q, want %q", commands, want)
@@ -159,7 +159,10 @@ func TestCommandTimeout(t *testing.T) {
 			return "", &commandError{command: args[0], err: ctx.Err()}
 		}}
 	}
-	check := func(ctx context.Context, c *Client) error { return c.Check(ctx, "api:local") }
+	check := func(ctx context.Context, c *Client) error {
+		_, err := c.Check(ctx, "api:local")
+		return err
+	}
 	tests := []struct {
 		command string
 		call    func(context.Context, *Client) error

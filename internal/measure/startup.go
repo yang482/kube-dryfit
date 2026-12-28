@@ -23,8 +23,8 @@ var ErrCreateUncertain = errors.New("container creation result is uncertain")
 
 // Runtime은 한 회차를 측정하는 데 필요한 컨테이너 동작이다.
 type Runtime interface {
-	// Check는 런타임에 접근할 수 있고 이미지가 로컬에 있는지 확인한다.
-	Check(ctx context.Context, image string) error
+	// Check는 런타임에 접근할 수 있는지 확인하고 로컬 이미지의 ID를 반환한다.
+	Check(ctx context.Context, image string) (string, error)
 	// Create는 컨테이너 ID를 반환한다. 생성 여부를 알 수 없으면 ErrCreateUncertain을 감싼다.
 	Create(ctx context.Context, spec Spec) (string, error)
 	Start(ctx context.Context, id string) error
@@ -111,11 +111,8 @@ func (e *CleanupError) Unwrap() error { return e.Err }
 
 // Startup은 새 컨테이너로 준비 시간을 한 번 재고 컨테이너를 정리한다.
 // 앱의 조기 종료와 시간 초과는 오류가 아니라 결과로 반환한다.
+// 정리에 실패하면 이미 얻은 결과도 오류와 함께 반환한다.
 func Startup(ctx context.Context, runtime Runtime, cfg Config) (result StartupResult, err error) {
-	if err := runtime.Check(ctx, cfg.Image); err != nil {
-		return StartupResult{}, fmt.Errorf("check runtime: %w", err)
-	}
-
 	run := newRun()
 	uncertain := false
 	defer func() {

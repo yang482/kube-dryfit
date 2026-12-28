@@ -1,0 +1,90 @@
+package measure
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// Report는 반복 측정의 기록이다. 중간에 멈추면 그때까지 끝난 회차만 담는다.
+type Report struct {
+	Image     string
+	ImageID   string
+	Requested int
+	// Runs는 결과를 얻은 회차를 실행한 순서대로 담는다.
+	Runs []StartupResult
+}
+
+// Stats는 준비 시간의 통계다.
+type Stats struct {
+	Samples          int
+	Min, Median, Max time.Duration
+}
+
+// Repeat은 같은 이미지로 runs회를 차례로 측정한다. 앱이 준비되지 않은 회차가 있어도 계속하고,
+// 런타임 오류나 정리 실패, 중단이 발생하면 그때까지의 기록과 오류를 반환한다.
+// onRun은 회차의 결과를 얻을 때마다 1부터 센 회차 번호와 함께 호출된다.
+func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, onRun func(int, StartupResult)) (Report, error) {
+	report := Report{Image: cfg.Image, Requested: runs}
+	imageID, err := runtime.Check(ctx, cfg.Image)
+	if err != nil {
+		return report, fmt.Errorf("check runtime: %w", err)
+	}
+	// 도중에 태그가 다른 이미지로 바뀌어도 결과가 섞이지 않도록 ID로 실행한다.
+	report.ImageID = imageID
+	cfg.Image = imageID
+
+	for number := 1; number <= runs; number++ {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		result, err := Startup(ctx, runtime, cfg)
+		if result.Outcome != "" {
+			report.Runs = append(report.Runs, result)
+			onRun(number, result)
+		}
+		if err != nil {
+			return report, fmt.Errorf("run %d: %w", number, err)
+		}
+	}
+	return report, nil
+}
+
+// Ready는 앱이 준비된 회차 수를 센다.
+func (r Report) Ready() int {
+	count := 0
+	for _, run := range r.Runs {
+		if run.Outcome == Ready {
+			count++
+		}
+	}
+	return count
+}
+
+// Failed는 앱이 준비되지 않은 회차 수를 센다. 실행하지 않은 회차는 포함하지 않는다.
+func (r Report) Failed() int {
+	return len(r.Runs) - r.Ready()
+}
+
+// Stats는 준비된 회차의 ReadyAfter로 통계를 낸다. 시계 오차가 의심되는 회차는 제외한다.
+// 쓸 수 있는 표본이 없으면 false를 반환한다.
+func (r Report) Stats() (Stats, bool) {
+	var samples []time.Duration
+	for _, run := range r.Runs {
+		if run.Outcome == Ready && !run.ClockSuspect() {
+			samples = append(samples, run.ReadyAfter)
+		}
+	}
+	if len(samples) == 0 {
+		return Stats{}, false
+	}
+
+	slices.Sort(samples)
+	middle := len(samples) / 2
+	median := samples[middle]
+	if len(samples)%2 == 0 {
+		median = samples[middle-1] + (samples[middle]-samples[middle-1])/2
+	}
+	return Stats{Samples: len(samples), Min: samples[0], Median: median, Max: samples[len(samples)-1]}, true
+}

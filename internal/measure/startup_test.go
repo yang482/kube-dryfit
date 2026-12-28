@@ -25,16 +25,20 @@ type fakeRuntime struct {
 	wait func(ctx context.Context) (int, error)
 
 	created       Run
+	images        []string
 	removed       []Run
 	uncertain     bool
 	removeCtxErr  error
 	removeHasTime bool
 }
 
-func (f *fakeRuntime) Check(context.Context, string) error { return f.checkErr }
+func (f *fakeRuntime) Check(context.Context, string) (string, error) {
+	return "sha256:sample", f.checkErr
+}
 
 func (f *fakeRuntime) Create(_ context.Context, spec Spec) (string, error) {
 	f.created = spec.Run
+	f.images = append(f.images, spec.Image)
 	return "container-id", f.createErr
 }
 
@@ -230,25 +234,23 @@ func TestStartupRuntimeErrors(t *testing.T) {
 		name          string
 		runtime       *fakeRuntime
 		wantErr       error
-		wantRemoved   bool
 		wantUncertain bool
 	}{
-		{name: "check", runtime: &fakeRuntime{checkErr: errRuntime}, wantErr: errRuntime},
-		{name: "create", runtime: &fakeRuntime{createErr: errRuntime}, wantErr: errRuntime, wantRemoved: true},
+		{name: "create", runtime: &fakeRuntime{createErr: errRuntime}, wantErr: errRuntime},
 		{
 			name:    "uncertain create",
 			runtime: &fakeRuntime{createErr: ErrCreateUncertain}, wantErr: ErrCreateUncertain,
-			wantRemoved: true, wantUncertain: true,
+			wantUncertain: true,
 		},
-		{name: "start", runtime: &fakeRuntime{startErr: errRuntime}, wantErr: errRuntime, wantRemoved: true},
-		{name: "inspect", runtime: &fakeRuntime{inspectErr: errRuntime}, wantErr: errRuntime, wantRemoved: true},
+		{name: "start", runtime: &fakeRuntime{startErr: errRuntime}, wantErr: errRuntime},
+		{name: "inspect", runtime: &fakeRuntime{inspectErr: errRuntime}, wantErr: errRuntime},
 		{
 			name: "wait",
 			runtime: &fakeRuntime{
 				state: State{Running: true, Address: "127.0.0.1:0"},
 				wait:  func(context.Context) (int, error) { return 0, errRuntime },
 			},
-			wantErr: errRuntime, wantRemoved: true,
+			wantErr: errRuntime,
 		},
 	}
 
@@ -258,11 +260,7 @@ func TestStartupRuntimeErrors(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) {
 				t.Errorf("Startup() error = %v, want %v", err, tt.wantErr)
 			}
-			if tt.wantRemoved {
-				tt.runtime.assertRemoved(t)
-			} else if len(tt.runtime.removed) != 0 {
-				t.Errorf("removed runs = %v, want none", tt.runtime.removed)
-			}
+			tt.runtime.assertRemoved(t)
 			if tt.runtime.uncertain != tt.wantUncertain {
 				t.Errorf("uncertain = %v, want %v", tt.runtime.uncertain, tt.wantUncertain)
 			}

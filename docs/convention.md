@@ -29,8 +29,9 @@ kube-dryfit/
 │   └── kube-dryfit/
 │       └── main.go
 ├── internal/
-│   ├── cli/                      # 예정
-│   │   └── measure.go
+│   ├── cli/
+│   │   ├── measure.go
+│   │   └── measure_test.go
 │   ├── docker/
 │   │   ├── docker.go
 │   │   ├── docker_test.go
@@ -38,7 +39,8 @@ kube-dryfit/
 │   ├── podman/                   # 지원 결정 시
 │   │   └── podman.go
 │   ├── measure/
-│   │   ├── runner.go             # 실행 인터페이스가 필요할 때
+│   │   ├── repeat.go             # 반복 측정과 통계
+│   │   ├── repeat_test.go
 │   │   ├── startup.go
 │   │   ├── startup_test.go
 │   │   └── shutdown.go           # 종료 측정 단계
@@ -73,12 +75,12 @@ kube-dryfit/
 
 ## 패키지와 의존 방향
 
-현재 실행 진입점은 `cmd/kube-dryfit/main.go`다. `internal/docker`와 `internal/measure`가 1회 측정을 맡는다. 명령과 옵션이 늘어나면 `internal/cli`로 분리한다.
+현재 실행 진입점은 `cmd/kube-dryfit/main.go`다. 결과 출력은 `internal/output`을 만들기 전까지 `internal/cli`가 맡는다.
 
 | 경로 | 책임 |
 |---|---|
-| `cmd/kube-dryfit` | 실행에 필요한 구현을 연결하고 종료 코드를 결정한다. |
-| `internal/cli` | 명령과 옵션을 해석하고 측정, 추천, 출력 순서를 조율한다. |
+| `cmd/kube-dryfit` | 중단 신호를 받고 실행에 필요한 구현을 연결한다. |
+| `internal/cli` | 명령과 옵션을 해석하고 측정, 추천, 출력 순서를 조율하며 종료 코드를 결정한다. |
 | `internal/docker` | Docker CLI로 컨테이너를 생성, 시작, 중지, 삭제한다. |
 | `internal/measure` | HTTP 준비 시간을 관측하고 회차별 결과와 통계를 기록한다. |
 | `internal/recommend` | 측정값과 조건으로 추천 후보 또는 보류 사유를 계산한다. |
@@ -132,7 +134,7 @@ kube-dryfit/
 | 0 | 요청한 작업 완료 | 추천 완료. 추천 기능이 없는 개발 1~2단계에서는 측정 성공 |
 | 1 | 도구 실행 오류 | Docker 연결 실패, 로컬에 이미지 없음, 컨테이너 정리 실패 |
 | 2 | 잘못된 입력 | 필수 옵션 누락, 지원하지 않는 단위 |
-| 3 | 앱 준비 실패 또는 추천 보류 | 측정 중 앱 종료, 준비 시간 초과, 성공 3회 미만, 편차 과다 |
+| 3 | 앱 준비 실패 또는 추천 보류 | 한 회차라도 앱 종료나 준비 시간 초과, 시계 오차로 쓸 수 있는 표본 없음, 성공 3회 미만, 편차 과다 |
 | 130 | 중단 신호 수신 | Ctrl+C(SIGINT) 또는 CI 작업 취소(SIGTERM) 후 정리 완료 |
 
 추천 기능이 들어가는 개발 3단계부터는 측정에 성공해도 추천을 내지 못하면 항상 코드 3을 반환한다. `--runs 1`로 동작만 확인한 경우도 같다.

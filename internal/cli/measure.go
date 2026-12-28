@@ -1,0 +1,178 @@
+// Package cli는 명령과 옵션을 해석해 측정하고, 결과를 출력하고, 종료 코드를 정한다.
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/yang482/kube-dryfit/internal/measure"
+)
+
+const (
+	exitOK          = 0
+	exitError       = 1
+	exitUsage       = 2
+	exitNotReady    = 3
+	exitInterrupted = 130
+
+	defaultRuns    = 3
+	maxRuns        = 100
+	defaultMaxWait = 120 * time.Second
+
+	usage = "usage: kube-dryfit measure --image IMAGE --port PORT --path PATH [--runs N] [--max-wait DURATION]"
+)
+
+type options struct {
+	config measure.Config
+	runs   int
+}
+
+// Run은 명령을 실행하고 종료 코드를 반환한다.
+func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, stderr io.Writer) int {
+	opts, err := parseArgs(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, usage)
+		return exitOK
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n%s\n", err, usage)
+		return exitUsage
+	}
+
+	fmt.Fprintln(stderr, "warning: starting the app can change data; use test databases and message queues only")
+	fmt.Fprintf(stderr, "measuring %s (runs %d, max wait %s per run)\n", opts.config.Image, opts.runs, opts.config.MaxWait)
+
+	report, err := measure.Repeat(ctx, runtime, opts.config, opts.runs, func(number int, result measure.StartupResult) {
+		fmt.Fprintf(stdout, "run %d/%d: %s\n", number, opts.runs, describe(result))
+		if result.ClockSuspect() {
+			fmt.Fprintf(stderr, "warning: run %d is excluded from statistics; container and host clocks may differ\n", number)
+		}
+	})
+	printSummary(stdout, report)
+
+	code := exitCode(ctx, report, err)
+	switch {
+	case code == exitInterrupted:
+		fmt.Fprintln(stderr, "interrupted; no measurement container was left behind")
+	case err != nil:
+		fmt.Fprintf(stderr, "error: %v\n", err)
+	}
+	return code
+}
+
+// exitCode는 정리 실패를 중단 신호와 앱 준비 실패보다 먼저 확인한다.
+func exitCode(ctx context.Context, report measure.Report, err error) int {
+	var cleanupErr *measure.CleanupError
+	_, usable := report.Stats()
+	switch {
+	case errors.As(err, &cleanupErr):
+		return exitError
+	case ctx.Err() != nil:
+		return exitInterrupted
+	case err != nil:
+		return exitError
+	case report.Failed() > 0 || !usable:
+		return exitNotReady
+	default:
+		return exitOK
+	}
+}
+
+func parseArgs(args []string) (options, error) {
+	if len(args) == 0 {
+		return options{}, errors.New("command is required")
+	}
+	switch args[0] {
+	case "measure":
+	case "help", "-h", "-help", "--help":
+		return options{}, flag.ErrHelp
+	default:
+		return options{}, fmt.Errorf("unknown command %q", args[0])
+	}
+
+	var opts options
+	cfg := &opts.config
+	flags := flag.NewFlagSet("measure", flag.ContinueOnError)
+	flags.SetOutput(io.Discard) // 오류와 사용법은 호출한 쪽에서 한 번만 출력한다.
+	flags.StringVar(&cfg.Image, "image", "", "")
+	flags.IntVar(&cfg.Port, "port", 0, "")
+	flags.StringVar(&cfg.Path, "path", "", "")
+	flags.IntVar(&opts.runs, "runs", defaultRuns, "")
+	flags.DurationVar(&cfg.MaxWait, "max-wait", defaultMaxWait, "")
+	if err := flags.Parse(args[1:]); err != nil {
+		return options{}, err
+	}
+
+	switch {
+	case flags.NArg() > 0:
+		return options{}, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	case cfg.Image == "":
+		return options{}, errors.New("--image is required")
+	case strings.HasPrefix(cfg.Image, "-"):
+		// docker가 이미지 이름을 옵션으로 해석하지 않게 한다.
+		return options{}, errors.New("--image must not start with -")
+	case cfg.Port < 1 || cfg.Port > 65535:
+		return options{}, errors.New("--port is required and must be between 1 and 65535")
+	case !strings.HasPrefix(cfg.Path, "/"):
+		return options{}, errors.New("--path is required and must start with /")
+	case opts.runs < 1 || opts.runs > maxRuns:
+		return options{}, fmt.Errorf("--runs must be between 1 and %d", maxRuns)
+	case cfg.MaxWait <= 0:
+		return options{}, errors.New("--max-wait must be positive")
+	}
+	if _, err := url.ParseRequestURI(cfg.Path); err != nil {
+		return options{}, fmt.Errorf("invalid --path: %w", err)
+	}
+	return opts, nil
+}
+
+func describe(result measure.StartupResult) string {
+	switch result.Outcome {
+	case measure.Ready:
+		return fmt.Sprintf("ready after %s (HTTP %d, host elapsed %s)",
+			seconds(result.ReadyAfter), result.LastStatus, seconds(result.HostElapsed))
+	case measure.Exited:
+		return fmt.Sprintf("app exited before becoming ready (exit code %d%s)", result.ExitCode, lastProbe(result))
+	default:
+		return fmt.Sprintf("app did not become ready within the maximum wait%s", lastProbe(result))
+	}
+}
+
+func lastProbe(result measure.StartupResult) string {
+	switch {
+	case result.LastError != nil:
+		return fmt.Sprintf(", last HTTP error: %v", result.LastError)
+	case result.LastStatus != 0:
+		return fmt.Sprintf(", last HTTP status: %d", result.LastStatus)
+	default:
+		return ""
+	}
+}
+
+func printSummary(w io.Writer, report measure.Report) {
+	if report.ImageID == "" {
+		return // 측정을 시작하지 못했다.
+	}
+	fmt.Fprintf(w, "image: %s (%s)\n", report.Image, report.ImageID)
+	fmt.Fprintf(w, "runs: %d requested, %d completed, %d ready, %d failed\n",
+		report.Requested, len(report.Runs), report.Ready(), report.Failed())
+	if stats, ok := report.Stats(); ok {
+		fmt.Fprintf(w, "startup time: min %s, median %s, max %s (samples: %d)\n",
+			seconds(stats.Min), seconds(stats.Median), seconds(stats.Max), stats.Samples)
+	} else {
+		fmt.Fprintln(w, "startup time: no usable samples")
+	}
+	if report.Failed() > 0 {
+		fmt.Fprintln(w, "check the port, path, and dependent services")
+	}
+}
+
+func seconds(d time.Duration) string {
+	return fmt.Sprintf("%.2fs", d.Seconds())
+}

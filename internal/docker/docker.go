@@ -95,18 +95,22 @@ func (c *Client) command(ctx context.Context, args ...string) (string, error) {
 	return output, err
 }
 
-// Check는 로컬 데몬에 연결되고 이미지가 로컬에 있는지 확인한다. 이미지를 내려받지 않는다.
-func (c *Client) Check(ctx context.Context, image string) error {
+// Check는 로컬 데몬에 연결되는지 확인하고 로컬 이미지의 ID를 반환한다. 이미지를 내려받지 않는다.
+func (c *Client) Check(ctx context.Context, image string) (string, error) {
 	if err := c.checkEndpoint(ctx); err != nil {
-		return err
+		return "", err
 	}
 	if _, err := c.command(ctx, "version", "--format", "{{.Server.Version}}"); err != nil {
-		return fmt.Errorf("connect to docker daemon: %w", err)
+		return "", fmt.Errorf("connect to docker daemon: %w", err)
 	}
-	if _, err := c.command(ctx, "image", "inspect", "--format", "{{.Id}}", image); err != nil {
-		return fmt.Errorf("find local image %q: %w", image, err)
+	id, err := c.command(ctx, "image", "inspect", "--format", "{{.Id}}", image)
+	if err != nil {
+		return "", fmt.Errorf("find local image %q: %w", image, err)
 	}
-	return nil
+	if id == "" {
+		return "", fmt.Errorf("find local image %q: docker returned no image id", image)
+	}
+	return id, nil
 }
 
 // checkEndpoint는 로컬 소켓이나 파이프로 연결하는지 확인한다.

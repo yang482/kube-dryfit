@@ -223,6 +223,47 @@ func TestIntegrationRenamedContainerIsReported(t *testing.T) {
 	}
 }
 
+// 첫 회차가 끝난 뒤 태그를 종료되는 이미지로 옮겨도 처음 확인한 이미지로 계속 측정해야 한다.
+func TestIntegrationRepeatKeepsImage(t *testing.T) {
+	const delay = 500 * time.Millisecond
+	image := buildSample(t, "SAMPLE_START_DELAY=500ms")
+	other := buildSample(t, "SAMPLE_MODE=exit")
+	// 태그를 옮기면 원래 이미지가 지워질 수 있으므로 다른 태그를 하나 더 둔다.
+	keep := image + "-keep"
+	tag := func(source, target string) {
+		if output, err := exec.Command("docker", "tag", source, target).CombinedOutput(); err != nil {
+			t.Errorf("tag image: %v\n%s", err, output)
+		}
+	}
+	tag(image, keep)
+	t.Cleanup(func() {
+		if output, err := exec.Command("docker", "image", "rm", keep).CombinedOutput(); err != nil {
+			t.Errorf("remove image tag: %v\n%s", err, output)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
+	defer cancel()
+	report, err := measure.Repeat(ctx, New(), measure.Config{
+		Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second,
+	}, 3, func(number int, _ measure.StartupResult) {
+		if number == 1 {
+			tag(other, image)
+		}
+	})
+	if err != nil {
+		t.Fatalf("Repeat() error = %v", err)
+	}
+	if len(report.Runs) != 3 || report.Failed() != 0 {
+		t.Fatalf("Repeat() = %+v, want three ready runs", report)
+	}
+	for i, run := range report.Runs {
+		if run.HostElapsed < delay {
+			t.Errorf("run %d host elapsed = %v, want at least %v", i+1, run.HostElapsed, delay)
+		}
+	}
+}
+
 func TestIntegrationInterruptRemovesContainer(t *testing.T) {
 	image := buildSample(t, "SAMPLE_MODE=unready")
 	ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)

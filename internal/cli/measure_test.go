@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -17,18 +17,28 @@ func TestParseArgs(t *testing.T) {
 	with := func(extra ...string) []string {
 		return append(append([]string{}, valid...), extra...)
 	}
-	want := measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait}
+	want := options{
+		config: measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait},
+		runs:   3,
+	}
 	shortWait := want
-	shortWait.MaxWait = 3 * time.Second
+	shortWait.config.MaxWait = 3 * time.Second
+	oneRun := want
+	oneRun.runs = 1
 
 	tests := []struct {
 		name    string
 		args    []string
-		want    measure.Config
+		want    options
 		wantErr bool
 	}{
 		{name: "defaults", args: valid, want: want},
 		{name: "max wait", args: with("--max-wait", "3s"), want: shortWait},
+		{name: "one run", args: with("--runs", "1"), want: oneRun},
+		{name: "zero runs", args: with("--runs", "0"), wantErr: true},
+		{name: "negative runs", args: with("--runs", "-1"), wantErr: true},
+		{name: "too many runs", args: with("--runs", "101"), wantErr: true},
+		{name: "fractional runs", args: with("--runs", "1.5"), wantErr: true},
 		{name: "no command", wantErr: true},
 		{name: "unknown command", args: []string{"apply"}, wantErr: true},
 		{name: "unknown option", args: with("--unknown"), wantErr: true},
@@ -66,20 +76,25 @@ func TestParseArgsHelp(t *testing.T) {
 }
 
 func TestExitCode(t *testing.T) {
+	ready := readyResult(time.Second)
+	exited := measure.StartupResult{Outcome: measure.Exited, ExitCode: 1}
+	suspect := measure.StartupResult{Outcome: measure.Ready, ReadyAfter: -time.Second, HostElapsed: time.Second}
 	cleanupErr := &measure.CleanupError{Container: "kube-dryfit-test", Err: errors.New("remove failed")}
 	tests := []struct {
 		name        string
-		outcome     measure.Outcome
+		runs        []measure.StartupResult
 		err         error
 		interrupted bool
 		want        int
 	}{
-		{name: "ready", outcome: measure.Ready, want: exitOK},
-		{name: "exited", outcome: measure.Exited, want: exitNotReady},
-		{name: "timed out", outcome: measure.TimedOut, want: exitNotReady},
-		{name: "runtime error", err: errors.New("connection failed"), want: exitError},
-		{name: "interrupted", err: context.Canceled, interrupted: true, want: exitInterrupted},
-		{name: "cleanup failed after exit", outcome: measure.Exited, err: cleanupErr, want: exitError},
+		{name: "all ready", runs: []measure.StartupResult{ready, ready}, want: exitOK},
+		{name: "some exited", runs: []measure.StartupResult{ready, exited, ready}, want: exitNotReady},
+		{name: "timed out", runs: []measure.StartupResult{{Outcome: measure.TimedOut}}, want: exitNotReady},
+		{name: "some clocks suspect", runs: []measure.StartupResult{ready, suspect}, want: exitOK},
+		{name: "all clocks suspect", runs: []measure.StartupResult{suspect}, want: exitNotReady},
+		{name: "runtime error", runs: []measure.StartupResult{ready}, err: errors.New("connection failed"), want: exitError},
+		{name: "interrupted", runs: []measure.StartupResult{exited}, err: context.Canceled, interrupted: true, want: exitInterrupted},
+		{name: "cleanup failed after exit", runs: []measure.StartupResult{exited}, err: cleanupErr, want: exitError},
 		{
 			name:        "cleanup failed after interrupt",
 			err:         errors.Join(context.Canceled, cleanupErr),
@@ -95,14 +110,14 @@ func TestExitCode(t *testing.T) {
 			if tt.interrupted {
 				cancel()
 			}
-			if got := exitCode(ctx, measure.StartupResult{Outcome: tt.outcome}, tt.err); got != tt.want {
+			if got := exitCode(ctx, measure.Report{Runs: tt.runs}, tt.err); got != tt.want {
 				t.Errorf("exitCode() = %d, want %d", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestExecuteUsage(t *testing.T) {
+func TestRunUsage(t *testing.T) {
 	tests := []struct {
 		name       string
 		args       []string
@@ -117,8 +132,8 @@ func TestExecuteUsage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			// 입력 단계에서 끝나므로 런타임을 쓰지 않는다.
-			if got := execute(t.Context(), tt.args, nil, &stdout, &stderr); got != tt.want {
-				t.Errorf("execute() = %d, want %d", got, tt.want)
+			if got := Run(t.Context(), tt.args, nil, &stdout, &stderr); got != tt.want {
+				t.Errorf("Run() = %d, want %d", got, tt.want)
 			}
 			output, other := &stderr, &stdout
 			if tt.wantStdout {
@@ -137,19 +152,19 @@ type cancelledRuntime struct {
 	cancel context.CancelFunc
 }
 
-func (r cancelledRuntime) Check(ctx context.Context, _ string) error {
+func (r cancelledRuntime) Check(ctx context.Context, _ string) (string, error) {
 	r.cancel()
-	return ctx.Err()
+	return "", ctx.Err()
 }
 
-func TestExecuteInterrupted(t *testing.T) {
+func TestRunInterrupted(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var stdout, stderr bytes.Buffer
 	args := []string{"measure", "--image", "api:local", "--port", "8080", "--path", "/ready"}
 
-	if got := execute(ctx, args, cancelledRuntime{cancel: cancel}, &stdout, &stderr); got != exitInterrupted {
-		t.Errorf("execute() = %d, want %d", got, exitInterrupted)
+	if got := Run(ctx, args, cancelledRuntime{cancel: cancel}, &stdout, &stderr); got != exitInterrupted {
+		t.Errorf("Run() = %d, want %d", got, exitInterrupted)
 	}
 	if !strings.Contains(stderr.String(), "interrupted;") || strings.Contains(stderr.String(), "error:") {
 		t.Errorf("stderr = %q, want only an interruption notice", stderr.String())
@@ -159,41 +174,69 @@ func TestExecuteInterrupted(t *testing.T) {
 	}
 }
 
-func TestPrintResult(t *testing.T) {
+func readyResult(after time.Duration) measure.StartupResult {
+	return measure.StartupResult{Outcome: measure.Ready, LastStatus: 200, ReadyAfter: after, HostElapsed: after + 100*time.Millisecond}
+}
+
+func TestDescribe(t *testing.T) {
 	tests := []struct {
 		name   string
 		result measure.StartupResult
 		want   string
 	}{
-		{name: "no result"},
-		{
-			name: "ready",
-			result: measure.StartupResult{
-				Outcome: measure.Ready, LastStatus: 200,
-				ReadyAfter: 1500 * time.Millisecond, HostElapsed: 1750 * time.Millisecond,
-			},
-			want: "ready after 1.50s (HTTP 200)\nhost elapsed 1.75s, including the start request\n",
-		},
+		{name: "ready", result: readyResult(1500 * time.Millisecond), want: "ready after 1.50s (HTTP 200, host elapsed 1.60s)"},
 		{
 			name:   "exited",
 			result: measure.StartupResult{Outcome: measure.Exited, ExitCode: 7, LastError: errors.New("EOF")},
-			want: "app exited before becoming ready (exit code 7)\nlast HTTP error: EOF\n" +
-				"check the port, path, and dependent services\n",
+			want:   "app exited before becoming ready (exit code 7, last HTTP error: EOF)",
 		},
 		{
 			name:   "timed out",
 			result: measure.StartupResult{Outcome: measure.TimedOut, LastStatus: 503},
-			want: "app did not become ready within the maximum wait\nlast HTTP status: 503\n" +
+			want:   "app did not become ready within the maximum wait, last HTTP status: 503",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := describe(tt.result); got != tt.want {
+				t.Errorf("describe() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPrintSummary(t *testing.T) {
+	tests := []struct {
+		name   string
+		report measure.Report
+		want   string
+	}{
+		{name: "not started", report: measure.Report{Image: "api:local", Requested: 3}},
+		{
+			name: "partial failure",
+			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 5, Runs: []measure.StartupResult{
+				readyResult(8200 * time.Millisecond), readyResult(8500 * time.Millisecond), {Outcome: measure.TimedOut},
+			}},
+			want: "image: api:local (sha256:abc)\n" +
+				"runs: 5 requested, 3 completed, 2 ready, 1 failed\n" +
+				"startup time: min 8.20s, median 8.35s, max 8.50s (samples: 2)\n" +
 				"check the port, path, and dependent services\n",
+		},
+		{
+			name:   "no runs",
+			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 1},
+			want: "image: api:local (sha256:abc)\nruns: 1 requested, 0 completed, 0 ready, 0 failed\n" +
+				"startup time: no usable samples\n",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var output bytes.Buffer
-			printResult(&output, tt.result)
+			printSummary(&output, tt.report)
 			if output.String() != tt.want {
-				t.Errorf("printResult() = %q, want %q", output.String(), tt.want)
+				t.Errorf("printSummary() = %q, want %q", output.String(), tt.want)
 			}
 		})
 	}
