@@ -154,8 +154,13 @@ func (c *Client) Check(ctx context.Context, cfg measure.Config) (measure.Target,
 		CPUs   int   `json:"cpus"`
 		Memory int64 `json:"memory"`
 	}
-	if err := c.query(ctx, &host, "info", "--format", `{"cpus":{{json .NCPU}},"memory":{{json .MemTotal}}}`); err != nil {
-		return measure.Target{}, fmt.Errorf("read docker host: %w", err)
+	// 표시용 정보이므로 조회하지 못해도 측정은 계속한다.
+	hostErr := c.query(ctx, &host, "info", "--format", `{"cpus":{{json .NCPU}},"memory":{{json .MemTotal}}}`)
+	if ctx.Err() != nil {
+		return measure.Target{}, ctx.Err()
+	}
+	if hostErr == nil && (host.CPUs < 1 || host.Memory < 1) {
+		hostErr = errors.New("docker returned no cpu count or memory")
 	}
 	var image struct {
 		ID   string `json:"id"`
@@ -177,6 +182,7 @@ func (c *Client) Check(ctx context.Context, cfg measure.Config) (measure.Target,
 		HostPlatform:  server.OS + "/" + server.Arch,
 		HostCPUs:      host.CPUs,
 		HostMemory:    host.Memory,
+		HostError:     hostErr,
 	}
 	if cfg.Network != "" {
 		id, err := c.findNetwork(ctx, cfg.Network)

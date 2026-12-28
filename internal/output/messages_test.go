@@ -3,11 +3,12 @@ package output
 import (
 	"regexp"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/yang482/kube-dryfit/internal/recommend"
 )
+
+var placeholder = regexp.MustCompile(`\{\w+\}`)
 
 var verb = regexp.MustCompile(`%(\[\d+\])?(\.\d+)?[a-z]`)
 
@@ -37,8 +38,8 @@ func TestCatalogsMatch(t *testing.T) {
 				t.Errorf("%s reason %q is missing or duplicated", language, reason)
 			}
 			seen[text] = true
-			if strings.Contains(text, minRunsPlaceholder) != (reason == recommend.TooFewReadyRuns) {
-				t.Errorf("%s reason %q has a wrong placeholder: %q", language, reason, text)
+			if got, want := placeholder.FindAllString(text, -1), placeholder.FindAllString(english.reasons[reason], -1); !slices.Equal(got, want) {
+				t.Errorf("%s reason %q uses %q, want %q", language, reason, got, want)
 			}
 		}
 	}

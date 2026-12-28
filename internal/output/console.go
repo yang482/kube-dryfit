@@ -20,14 +20,33 @@ const (
 
 // Console은 결과를 stdout에, 진행 상황과 경고, 오류를 stderr에 쓴다.
 type Console struct {
-	stdout, stderr io.Writer
-	catalog        catalog
+	stdout  *resultWriter
+	stderr  io.Writer
+	catalog catalog
+}
+
+// resultWriter는 처음 발생한 쓰기 오류를 기억하고 그 뒤로는 쓰지 않는다.
+type resultWriter struct {
+	writer io.Writer
+	err    error
+}
+
+func (w *resultWriter) Write(data []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	var written int
+	written, w.err = w.writer.Write(data)
+	return written, w.err
 }
 
 // New는 ParseLanguage가 반환한 언어로 표시하는 Console을 만든다.
 func New(stdout, stderr io.Writer, language Language) *Console {
-	return &Console{stdout: stdout, stderr: stderr, catalog: catalogs[language]}
+	return &Console{stdout: &resultWriter{writer: stdout}, stderr: stderr, catalog: catalogs[language]}
 }
+
+// OutputError는 결과를 쓰다가 처음 발생한 오류를 반환한다.
+func (c *Console) OutputError() error { return c.stdout.err }
 
 func (c *Console) text(k key, args ...any) string {
 	return fmt.Sprintf(c.catalog.text[k], args...)
@@ -89,8 +108,14 @@ func (c *Console) Summary(report measure.Report) {
 		return
 	}
 	c.result(imageLine, report.Config.Image, target.ImageID, target.ImagePlatform)
-	c.result(hostLine, target.Runtime, target.HostPlatform, target.HostCPUs,
-		fmt.Sprintf("%.1fGiB", float64(target.HostMemory)/gibibyte))
+	cpus, memory := c.text(unknown), c.text(unknown)
+	if target.HostError == nil {
+		cpus = strconv.Itoa(target.HostCPUs)
+		memory = fmt.Sprintf("%.1fGiB", float64(target.HostMemory)/gibibyte)
+	} else {
+		c.notice(warnHost, target.HostError)
+	}
+	c.result(hostLine, target.Runtime, target.HostPlatform, cpus, memory)
 	c.result(limitsLine, c.cpu(report.Config.Limits.MilliCPU), c.memory(report.Config.Limits.MemoryBytes))
 	if report.Config.Network != "" {
 		c.result(networkLine, report.Config.Network)
@@ -124,21 +149,29 @@ func (c *Console) Recommendation(cfg measure.Config, probe recommend.StartupProb
 	))
 }
 
-// Held는 추천을 보류한 이유를 표시한다.
-func (c *Console) Held(reasons []recommend.Reason) {
+// Held는 추천을 보류한 이유를 표시한다. 편차가 이유이면 판정에 쓴 값도 함께 표시한다.
+func (c *Console) Held(reasons []recommend.Reason, spread recommend.Spread) {
 	fmt.Fprintln(c.stdout)
 	c.result(held)
 	for _, reason := range reasons {
-		fmt.Fprintf(c.stdout, "  - %s\n", c.reason(reason))
+		fmt.Fprintf(c.stdout, "  - %s\n", c.reason(reason, spread))
 	}
 }
 
-func (c *Console) reason(reason recommend.Reason) string {
+func (c *Console) reason(reason recommend.Reason, spread recommend.Spread) string {
 	text, ok := c.catalog.reasons[reason]
 	if !ok {
 		return string(reason)
 	}
-	return strings.ReplaceAll(text, minRunsPlaceholder, strconv.Itoa(recommend.MinReadyRuns))
+	return strings.NewReplacer(
+		"{minReadyRuns}", strconv.Itoa(recommend.MinReadyRuns),
+		"{fastest}", c.seconds(spread.Fastest),
+		"{slowest}", c.seconds(spread.Slowest),
+		"{difference}", c.seconds(spread.Difference()),
+		"{ratio}", fmt.Sprintf("%.2f", spread.Ratio()),
+		"{heldDifference}", c.seconds(recommend.HeldDifference),
+		"{heldRatio}", strconv.Itoa(recommend.HeldRatio),
+	).Replace(text)
 }
 
 // Kept는 남겨 둔 컨테이너를 확인하고 지우는 방법을 알린다.

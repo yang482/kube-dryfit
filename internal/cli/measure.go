@@ -44,7 +44,9 @@ type options struct {
 func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, stderr io.Writer) int {
 	opts, err := parseArgs(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(stdout, usage)
+		if _, err := fmt.Fprintln(stdout, usage); err != nil {
+			return exitError
+		}
 		return exitOK
 	}
 	if err != nil {
@@ -54,28 +56,49 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 
 	console := output.New(stdout, stderr, opts.language)
 	console.Start(opts.config, opts.runs)
-	report, err := measure.Repeat(ctx, runtime, opts.config, opts.runs, func(number int, result measure.StartupResult) {
+	// 결과를 쓸 수 없으면 정리한 뒤 남은 회차를 측정하지 않는다.
+	repeatCtx, stopRepeat := context.WithCancel(ctx)
+	defer stopRepeat()
+	report, err := measure.Repeat(repeatCtx, runtime, opts.config, opts.runs, func(number int, result measure.StartupResult) {
 		console.Run(number, opts.runs, result)
+		if console.OutputError() != nil {
+			stopRepeat()
+		}
 	})
+	if console.OutputError() != nil && err == context.Canceled {
+		err = nil // 출력 실패로 직접 멈춘 것이므로 아래에서 출력 오류로 알린다.
+	}
 	console.Summary(report)
 	if id := report.KeptID(); id != "" {
 		console.Kept(id)
 	}
 
 	// 측정을 마치지 못한 기록으로는 추천 여부를 판단하지 않는다.
-	switch code := measurementCode(ctx, report, err); code {
+	code := measurementCode(ctx, report, err)
+	switch code {
 	case exitOK:
+		if console.OutputError() == nil {
+			code = printRecommendation(console, report)
+		}
 	case exitInterrupted:
 		console.Interrupted()
-		return code
 	default:
 		console.Error(err)
-		return code
 	}
 
+	if err := console.OutputError(); err != nil {
+		console.Error(fmt.Errorf("write output: %w", err))
+		if code != exitInterrupted {
+			code = exitError
+		}
+	}
+	return code
+}
+
+func printRecommendation(console *output.Console, report measure.Report) int {
 	probe, reasons := recommend.Startup(report)
 	if len(reasons) > 0 {
-		console.Held(reasons)
+		console.Held(reasons, recommend.SpreadOf(report))
 		return exitNotReady
 	}
 	console.Recommendation(report.Config, probe)
@@ -157,6 +180,11 @@ func parseArgs(args []string) (options, error) {
 		return options{}, errors.New("--port is required and must be between 1 and 65535")
 	case !strings.HasPrefix(cfg.Path, "/"):
 		return options{}, errors.New("--path is required and must start with /")
+	case strings.HasPrefix(cfg.Path, "//"):
+		// Kubernetes는 경로를 URL로 해석하므로 첫 부분을 호스트로 보고 버린다.
+		return options{}, errors.New("--path must not start with //")
+	case strings.Contains(cfg.Path, "#"):
+		return options{}, errors.New("--path must not contain #; use %23 if it is part of the path")
 	case opts.runs < 1 || opts.runs > maxRuns:
 		return options{}, fmt.Errorf("--runs must be between 1 and %d", maxRuns)
 	case cfg.MaxWait <= 0:

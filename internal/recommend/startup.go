@@ -7,18 +7,20 @@ import (
 	"github.com/yang482/kube-dryfit/internal/measure"
 )
 
-// MinReadyRuns는 추천에 필요한 준비 성공 횟수다.
-const MinReadyRuns = 3
+const (
+	// MinReadyRuns는 추천에 필요한 준비 성공 횟수다.
+	MinReadyRuns = 3
+
+	// HeldDifference와 HeldRatio는 편차로 추천을 보류하는 기준이다. 둘 다 만족해야 보류한다.
+	HeldDifference = 5 * time.Second
+	HeldRatio      = 2
+)
 
 const (
 	safetyFactor = 2
 	minWait      = 30 * time.Second
 	probePeriod  = 5 * time.Second
 	probeTimeout = time.Second
-
-	// 두 조건을 모두 만족하면 편차가 크다고 본다.
-	spreadDifference = 5 * time.Second
-	spreadRatio      = 2
 )
 
 // Reason은 추천을 보류하는 사유의 코드다. 표시할 문구는 출력 단계에서 정한다.
@@ -63,33 +65,51 @@ func (p StartupProbe) Budget() time.Duration {
 	return p.Period * time.Duration(p.FailureThreshold)
 }
 
+// Spread는 통계에 쓴 준비 시간의 편차다. 표시한 숫자로 같은 판정을 할 수 있도록 밀리초로 올림한다.
+type Spread struct {
+	Fastest, Slowest time.Duration
+}
+
+// SpreadOf는 쓸 수 있는 표본이 없으면 빈 값을 반환한다.
+func SpreadOf(report measure.Report) Spread {
+	stats, _ := report.Stats()
+	return Spread{Fastest: measure.CeilMillisecond(stats.Min), Slowest: measure.CeilMillisecond(stats.Max)}
+}
+
+func (s Spread) Difference() time.Duration { return s.Slowest - s.Fastest }
+
+func (s Spread) Ratio() float64 { return float64(s.Slowest) / float64(s.Fastest) }
+
+func (s Spread) large() bool {
+	return s.Difference() >= HeldDifference && s.Slowest >= s.Fastest*HeldRatio
+}
+
 // Startup은 startupProbe 후보를 계산한다. 보류 사유가 하나라도 있으면 사유만 반환한다.
 // 통계에서 제외한 회차까지 포함한 전체 기록으로 판단한다.
 func Startup(report measure.Report) (StartupProbe, []Reason) {
-	stats, _ := report.Stats()
-	if reasons := holdReasons(report, stats); len(reasons) > 0 {
+	spread := SpreadOf(report)
+	if reasons := holdReasons(report, spread); len(reasons) > 0 {
 		return StartupProbe{}, reasons
 	}
 
-	slowest := measure.CeilMillisecond(stats.Max)
-	wait := max(slowest*safetyFactor, minWait)
+	wait := max(spread.Slowest*safetyFactor, minWait)
 	return StartupProbe{
 		Period:           probePeriod,
 		Timeout:          probeTimeout,
 		FailureThreshold: int((wait + probePeriod - 1) / probePeriod),
-		Slowest:          slowest,
+		Slowest:          spread.Slowest,
 		Factor:           safetyFactor,
 		MinWait:          minWait,
 		Wait:             wait,
 	}, nil
 }
 
-func holdReasons(report measure.Report, stats measure.Stats) []Reason {
+func holdReasons(report measure.Report, spread Spread) []Reason {
 	found := map[Reason]bool{
 		CPUNotSpecified:    !report.Config.Limits.MilliCPU.Specified,
 		MemoryNotSpecified: !report.Config.Limits.MemoryBytes.Specified,
 		TooFewReadyRuns:    report.Ready() < MinReadyRuns,
-		LargeSpread:        stats.Max-stats.Min >= spreadDifference && stats.Max >= stats.Min*spreadRatio,
+		LargeSpread:        spread.large(),
 	}
 	for _, run := range report.Runs {
 		switch run.Outcome {

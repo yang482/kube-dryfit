@@ -26,6 +26,11 @@ func TestParseArgs(t *testing.T) {
 		config: measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait},
 		runs:   3, language: output.English,
 	}
+	withPath := func(path string) options {
+		opts := want
+		opts.config.Path = path
+		return opts
+	}
 	shortWait := want
 	shortWait.config.MaxWait = 3 * time.Second
 	limited := want
@@ -86,6 +91,11 @@ func TestParseArgs(t *testing.T) {
 		{name: "missing path", args: []string{"measure", "--image", "api:local", "--port", "8080"}, wantErr: true},
 		{name: "relative path", args: with("--path", "ready"), wantErr: true},
 		{name: "invalid path", args: with("--path", "/%zz"), wantErr: true},
+		{name: "path starting with two slashes", args: with("--path", "//example/ready"), wantErr: true},
+		{name: "path with fragment", args: with("--path", "/ready#section"), wantErr: true},
+		{name: "path with query", args: with("--path", "/ready?full=1&x=2"), want: withPath("/ready?full=1&x=2")},
+		{name: "path with encoded hash", args: with("--path", "/ready%23section"), want: withPath("/ready%23section")},
+		{name: "path outside ascii", args: with("--path", "/준비"), want: withPath("/준비")},
 		{name: "zero max wait", args: with("--max-wait", "0s"), wantErr: true},
 		{name: "max wait without unit", args: with("--max-wait", "3"), wantErr: true},
 	}
@@ -331,6 +341,56 @@ func TestRunHolds(t *testing.T) {
 			}
 			if !strings.Contains(stderr.String(), tt.wantStderr) {
 				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
+// limitedWriter는 정해진 바이트까지만 쓰고 그 뒤에는 디스크가 가득 찬 것처럼 실패한다.
+type limitedWriter struct {
+	bytes.Buffer
+	limit int
+}
+
+func (w *limitedWriter) Write(data []byte) (int, error) {
+	if remaining := w.limit - w.Len(); len(data) > remaining {
+		written, _ := w.Buffer.Write(data[:remaining])
+		return written, errors.New("disk is full")
+	}
+	return w.Buffer.Write(data)
+}
+
+func TestRunReportsOutputFailure(t *testing.T) {
+	var full, discard bytes.Buffer
+	if got := Run(t.Context(), measureArgs(), newReadyRuntime(t), &full, &discard); got != exitOK {
+		t.Fatalf("Run() = %d, want %d", got, exitOK)
+	}
+	tests := []struct {
+		name        string
+		limit       int
+		wantCreated int
+	}{
+		{name: "first run", limit: 0, wantCreated: 1},
+		{name: "summary", limit: strings.Index(full.String(), "image:") + 3, wantCreated: 3},
+		// 측정 시간에 따라 길이가 조금 달라져도 YAML 안에서 실패하도록 여유를 둔다.
+		{name: "yaml", limit: full.Len() - 40, wantCreated: 3},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runtime := newReadyRuntime(t)
+			removed := 0
+			runtime.removeErr = func(int) error { removed++; return nil }
+			stdout := &limitedWriter{limit: tt.limit}
+			var stderr bytes.Buffer
+			if got := Run(t.Context(), measureArgs(), runtime, stdout, &stderr); got != exitError {
+				t.Errorf("Run() = %d, want %d", got, exitError)
+			}
+			if !strings.Contains(stderr.String(), "error: write output: disk is full") || strings.Contains(stderr.String(), "canceled") {
+				t.Errorf("stderr = %q, want only the output error", stderr.String())
+			}
+			if runtime.created != tt.wantCreated || removed != tt.wantCreated {
+				t.Errorf("created = %d, removed = %d, want %d", runtime.created, removed, tt.wantCreated)
 			}
 		})
 	}

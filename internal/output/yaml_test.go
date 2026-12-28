@@ -1,6 +1,9 @@
 package output
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
 
 func TestYAMLString(t *testing.T) {
 	tests := []struct {
@@ -19,6 +22,13 @@ func TestYAMLString(t *testing.T) {
 		t.Run(tt.value, func(t *testing.T) {
 			if got := yamlString(tt.value); got != tt.want {
 				t.Errorf("yamlString(%q) = %s, want %s", tt.value, got, tt.want)
+			}
+			if tt.want[0] != '"' {
+				return
+			}
+			var restored string
+			if err := json.Unmarshal([]byte(tt.want), &restored); err != nil || restored != tt.value {
+				t.Errorf("restored path = %q, %v, want %q", restored, err, tt.value)
 			}
 		})
 	}

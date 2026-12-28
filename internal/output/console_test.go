@@ -65,7 +65,7 @@ func TestRecommendationOutput(t *testing.T) {
 		want     string
 	}{
 		{language: English, want: `image: api:local (sha256:abc, linux/amd64)
-environment: Docker 29.0.0 on linux/amd64, 4 CPUs, 8.0GiB memory
+environment: Docker 29.0.0 on linux/amd64, CPUs 4, memory 8.0GiB
 requested limits: cpu 500m, memory 768Mi
 runs: 3 requested, 3 completed, 3 ready, 0 failed
 startup time: min 38.000s, median 39.000s, max 39.400s (samples: 3)
@@ -77,7 +77,7 @@ basis: slowest run 39.400s; max(39.400s x 2, 30.000s) = 78.800s; rounded up to 5
 # CPU 500m, memory 768Mi, slowest single-instance run 39.400s
 ` + fields},
 		{language: Korean, want: `이미지: api:local (sha256:abc, linux/amd64)
-측정 환경: Docker 29.0.0, linux/amd64, CPU 4개, 메모리 8.0GiB
+측정 환경: Docker 29.0.0, linux/amd64, CPU 수 4, 메모리 8.0GiB
 요청한 제한: CPU 500m, 메모리 768Mi
 측정 횟수: 요청 3회, 완료 3회, 준비 성공 3회, 실패 0회
 준비 시간: 최솟값 38.000초, 중앙값 39.000초, 최댓값 39.400초 (표본 3개)
@@ -139,8 +139,9 @@ func TestRecommendationBasisAtBoundary(t *testing.T) {
 
 func TestHeldOutput(t *testing.T) {
 	reasons := recommend.Reasons()
-	english := render(t, English, func(c *Console) { c.Held(reasons) })
-	korean := render(t, Korean, func(c *Console) { c.Held(reasons) })
+	spread := recommend.SpreadOf(reportOf(ready(5*time.Second), ready(10*time.Second), ready(12500*time.Millisecond)))
+	english := render(t, English, func(c *Console) { c.Held(reasons, spread) })
+	korean := render(t, Korean, func(c *Console) { c.Held(reasons, spread) })
 
 	number := regexp.MustCompile(`\d+`)
 	englishLines, koreanLines := strings.Split(english, "\n"), strings.Split(korean, "\n")
@@ -157,8 +158,13 @@ func TestHeldOutput(t *testing.T) {
 			t.Errorf("held output = %q, want no yaml or placeholder", output)
 		}
 	}
-	if want := "fewer than 3 runs became ready; measure at least 3 runs"; !strings.Contains(english, want) {
-		t.Errorf("held output = %q, want %q", english, want)
+	for _, want := range []string{
+		"fewer than 3 runs became ready; measure at least 3 runs",
+		"5.000s to 12.500s, difference 7.500s, ratio 2.50 (held at 5.000s or more and 2 times or more)",
+	} {
+		if !strings.Contains(english, want) {
+			t.Errorf("held output = %q, want %q", english, want)
+		}
 	}
 }
 
@@ -171,7 +177,7 @@ func TestSummary(t *testing.T) {
 	partial.Config.Network, partial.Config.EnvFile = "test", "secret-path.env"
 
 	want := `image: api:local (sha256:abc, linux/amd64)
-environment: Docker 29.0.0 on linux/amd64, 4 CPUs, 8.0GiB memory
+environment: Docker 29.0.0 on linux/amd64, CPUs 4, memory 8.0GiB
 requested limits: cpu not specified, memory none
 network: test
 env file: used
@@ -187,6 +193,19 @@ startup time: min 1.000s, median 1.000s, max 1.000s (samples: 1)
 	}
 	if got := render(t, English, func(c *Console) { c.Summary(reportOf()) }); !strings.Contains(got, "no usable samples") {
 		t.Errorf("Summary() = %q, want no usable samples", got)
+	}
+}
+
+func TestSummaryWithoutHostInformation(t *testing.T) {
+	report := reportOf(ready(time.Second))
+	report.Target.HostCPUs, report.Target.HostMemory = 0, 0
+	report.Target.HostError = errors.New("info failed")
+	for language, want := range map[Language]string{English: "CPUs unknown, memory unknown", Korean: "CPU 수 알 수 없음, 메모리 알 수 없음"} {
+		var stdout, stderr bytes.Buffer
+		New(&stdout, &stderr, language).Summary(report)
+		if !strings.Contains(stdout.String(), want) || !strings.Contains(stderr.String(), "info failed") {
+			t.Errorf("%s: stdout = %q, stderr = %q, want %q and a warning", language, stdout.String(), stderr.String(), want)
+		}
 	}
 }
 

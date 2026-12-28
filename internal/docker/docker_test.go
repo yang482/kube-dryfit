@@ -74,6 +74,38 @@ func TestCreateEnvironmentArguments(t *testing.T) {
 	}
 }
 
+// 장비 정보는 표시에만 쓰므로 조회하지 못해도 측정할 수 있어야 한다.
+func TestCheckWithoutHostInformation(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+		err    error
+	}{
+		{name: "command failed", err: errors.New("info failed")},
+		{name: "invalid output", output: "unexpected"},
+		{name: "missing values", output: `{"cpus":null,"memory":null}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
+				if args[0] == "info" {
+					return tt.output, tt.err
+				}
+				output, _ := checkResponse(args)
+				return output, nil
+			}}
+			target, err := client.Check(t.Context(), measure.Config{Image: "api:local"})
+			if err != nil {
+				t.Fatalf("Check() error = %v", err)
+			}
+			if target.ImageID != "sha256:image" || target.HostError == nil {
+				t.Errorf("Check() = %+v, want an image and a host error", target)
+			}
+		})
+	}
+}
+
 func TestCheckNetwork(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -386,7 +418,6 @@ func TestCommandTimeout(t *testing.T) {
 	}{
 		{command: "context inspect", call: check, want: commandTimeout},
 		{command: "version", call: check, want: commandTimeout},
-		{command: "info", call: check, want: commandTimeout},
 		{command: "image inspect", call: check, want: commandTimeout},
 		{command: "create", want: commandTimeout, call: func(ctx context.Context, c *Client) error {
 			_, err := c.Create(ctx, measure.Spec{Run: testRun, Image: "api:local", Port: 8080})

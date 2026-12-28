@@ -62,6 +62,8 @@ type Target struct {
 	HostPlatform string
 	HostCPUs     int
 	HostMemory   int64
+	// HostError는 장비의 CPU와 메모리를 조회하지 못한 이유다. 이때 HostCPUs와 HostMemory는 쓰지 않는다.
+	HostError error
 }
 
 // Spec은 컨테이너 생성 조건이다.

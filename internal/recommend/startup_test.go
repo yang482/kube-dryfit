@@ -114,6 +114,9 @@ func TestStartupHolds(t *testing.T) {
 		{name: "clock suspect", report: reportOf(ready(second), clock, ready(second), ready(second)), want: []Reason{ClockSuspect}},
 		{name: "large spread", report: seconds(10, 30, 30), want: []Reason{LargeSpread}},
 		{name: "spread at both limits", report: seconds(5, 10, 10), want: []Reason{LargeSpread}},
+		// 판정에는 화면에 표시하는 값(5.001초, 10.001초)을 쓴다.
+		{name: "ratio below limit after rounding", report: reportOf(ready(5000100*time.Microsecond), ready(10000200*time.Microsecond), ready(10*second))},
+		{name: "ratio at limit after rounding", report: reportOf(ready(5000100*time.Microsecond), ready(10001100*time.Microsecond), ready(10*second)), want: []Reason{LargeSpread}},
 		{name: "small difference", report: seconds(1, 2, 3)},
 		{name: "difference below limit", report: seconds(4.999, 9.998, 9.998)},
 		{name: "ratio below limit", report: seconds(5.001, 10.001, 10.001)},

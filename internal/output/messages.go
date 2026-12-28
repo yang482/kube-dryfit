@@ -18,6 +18,7 @@ const (
 	warnClock
 	warnCPU
 	warnMemory
+	warnHost
 	imageLine
 	hostLine
 	limitsLine
@@ -28,6 +29,7 @@ const (
 	statsLine
 	noSamples
 	notSpecified
+	unknown
 	unlimited
 	singleInstance
 	recommendation
@@ -41,11 +43,9 @@ const (
 	keyCount
 )
 
-// minRunsPlaceholder는 보류 사유 문구에서 최소 성공 횟수로 바뀐다.
-const minRunsPlaceholder = "{minReadyRuns}"
-
 type catalog struct {
-	text    map[key]string
+	text map[key]string
+	// reasons의 {이름}은 표시할 때 추천 패키지의 기준과 측정값으로 바뀐다.
 	reasons map[recommend.Reason]string
 }
 
@@ -66,7 +66,7 @@ var catalogs = map[Language]catalog{
 			warnCPU:        "warning: run %d: docker settings do not match the requested cpu limit; not used in statistics",
 			warnMemory:     "warning: run %d: docker settings do not match the requested memory limit without swap; not used in statistics",
 			imageLine:      "image: %s (%s, %s)",
-			hostLine:       "environment: %s on %s, %d CPUs, %s memory",
+			hostLine:       "environment: %s on %s, CPUs %s, memory %s",
 			limitsLine:     "requested limits: cpu %s, memory %s",
 			networkLine:    "network: %s",
 			envFileLine:    "env file: used",
@@ -75,6 +75,8 @@ var catalogs = map[Language]catalog{
 			statsLine:      "startup time: min %s, median %s, max %s (samples: %d)",
 			noSamples:      "startup time: no usable samples",
 			notSpecified:   "not specified",
+			unknown:        "unknown",
+			warnHost:       "warning: could not read the cpu count and memory of the docker host: %v",
 			unlimited:      "none",
 			singleInstance: "Single-instance measurement; concurrent startup not verified",
 			recommendation: "startupProbe recommendation: %s",
@@ -93,7 +95,7 @@ var catalogs = map[Language]catalog{
 			recommend.CPUNotSpecified:    "the cpu condition is unknown; set --cpu to a limit or none",
 			recommend.MemoryNotSpecified: "the memory condition is unknown; set --memory to a limit or none",
 			recommend.TooFewReadyRuns:    "fewer than {minReadyRuns} runs became ready; measure at least {minReadyRuns} runs",
-			recommend.LargeSpread:        "startup times vary too much; compare the first run with later runs and check for resource contention",
+			recommend.LargeSpread:        "startup times vary too much: {fastest} to {slowest}, difference {difference}, ratio {ratio} (held at {heldDifference} or more and {heldRatio} times or more); compare the first run with later runs and check for resource contention",
 			recommend.LimitMismatch:      "docker settings did not match the requested limits; check the environment and measure again",
 			recommend.ClockSuspect:       "container and host clocks may differ; check time synchronization and measure again",
 		},
@@ -114,7 +116,7 @@ var catalogs = map[Language]catalog{
 			warnCPU:        "경고: %d회차: Docker 설정이 요청한 CPU 제한과 달라 통계에서 제외합니다",
 			warnMemory:     "경고: %d회차: Docker 설정이 요청한 메모리 제한(스왑 없음)과 달라 통계에서 제외합니다",
 			imageLine:      "이미지: %s (%s, %s)",
-			hostLine:       "측정 환경: %s, %s, CPU %d개, 메모리 %s",
+			hostLine:       "측정 환경: %s, %s, CPU 수 %s, 메모리 %s",
 			limitsLine:     "요청한 제한: CPU %s, 메모리 %s",
 			networkLine:    "네트워크: %s",
 			envFileLine:    "환경 변수 파일: 사용함",
@@ -123,6 +125,8 @@ var catalogs = map[Language]catalog{
 			statsLine:      "준비 시간: 최솟값 %s, 중앙값 %s, 최댓값 %s (표본 %d개)",
 			noSamples:      "준비 시간: 쓸 수 있는 표본 없음",
 			notSpecified:   "지정 안 함",
+			unknown:        "알 수 없음",
+			warnHost:       "경고: Docker가 실행되는 장비의 CPU 수와 메모리를 조회하지 못했습니다: %v",
 			unlimited:      "제한 없음",
 			singleInstance: "단독 실행 기준, 동시 시작 미검증",
 			recommendation: "startupProbe 추천: %s",
@@ -141,7 +145,7 @@ var catalogs = map[Language]catalog{
 			recommend.CPUNotSpecified:    "CPU 조건을 알 수 없습니다. --cpu에 제한값이나 none을 지정하세요",
 			recommend.MemoryNotSpecified: "메모리 조건을 알 수 없습니다. --memory에 제한값이나 none을 지정하세요",
 			recommend.TooFewReadyRuns:    "준비에 성공한 회차가 {minReadyRuns}회보다 적습니다. {minReadyRuns}회 이상 측정하세요",
-			recommend.LargeSpread:        "준비 시간의 편차가 큽니다. 첫 실행과 이후 실행을 비교하고 자원 경합을 확인하세요",
+			recommend.LargeSpread:        "준비 시간의 편차가 큽니다. {fastest}~{slowest}, 차이 {difference}, 비율 {ratio}배 (차이 {heldDifference} 이상이면서 {heldRatio}배 이상이면 보류). 첫 실행과 이후 실행을 비교하고 자원 경합을 확인하세요",
 			recommend.LimitMismatch:      "Docker 설정이 요청한 자원 제한과 다릅니다. 실행 환경을 확인한 뒤 다시 측정하세요",
 			recommend.ClockSuspect:       "컨테이너와 호스트의 시계가 어긋난 것으로 보입니다. 시각 동기화를 확인한 뒤 다시 측정하세요",
 		},
