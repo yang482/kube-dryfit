@@ -38,10 +38,10 @@ type fakeRuntime struct {
 	removeHasTime bool
 }
 
-func (f *fakeRuntime) Check(_ context.Context, _, network string) (Target, error) {
+func (f *fakeRuntime) Check(_ context.Context, cfg Config) (Target, error) {
 	target := Target{ImageID: "sha256:sample"}
-	if network != "" {
-		target.NetworkID = network + "-id"
+	if cfg.Network != "" {
+		target.NetworkID = cfg.Network + "-id"
 	}
 	return target, f.checkErr
 }

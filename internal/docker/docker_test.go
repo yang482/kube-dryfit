@@ -12,6 +12,22 @@ import (
 	"github.com/yang482/kube-dryfit/internal/measure"
 )
 
+// checkResponse는 Check의 조회 명령에 답한다. 다른 명령이면 false를 반환한다.
+func checkResponse(args []string) (string, bool) {
+	switch args[0] {
+	case "context":
+		return "unix:///var/run/docker.sock", true
+	case "version":
+		return `{"version":"29.0.0","os":"linux","arch":"arm64"}`, true
+	case "info":
+		return `{"cpus":4,"memory":8589934592}`, true
+	case "image":
+		return `{"id":"sha256:image","os":"linux","arch":"amd64"}`, true
+	default:
+		return "", false
+	}
+}
+
 var testRun = measure.Run{ID: "abc123", Name: "kube-dryfit-abc123"}
 
 const ownedContainer = `{"id":"full-id","name":"/kube-dryfit-abc123",` +
@@ -75,20 +91,20 @@ func TestCheckNetwork(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
-				switch args[0] {
-				case "context":
-					return "unix:///var/run/docker.sock", nil
-				case "network":
-					return tt.output, tt.err
-				default:
-					return "sha256:image", nil
+				if output, ok := checkResponse(args); ok {
+					return output, nil
 				}
+				return tt.output, tt.err
 			}}
-			got, err := client.Check(t.Context(), "api:local", "test")
+			got, err := client.Check(t.Context(), measure.Config{Image: "api:local", Network: "test"})
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Check() error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if want := (measure.Target{ImageID: "sha256:image", NetworkID: "network-id"}); !tt.wantErr && got != want {
+			want := measure.Target{
+				ImageID: "sha256:image", ImagePlatform: "linux/amd64", NetworkID: "network-id",
+				Runtime: "Docker 29.0.0", HostPlatform: "linux/arm64", HostCPUs: 4, HostMemory: 8 << 30,
+			}
+			if !tt.wantErr && got != want {
 				t.Errorf("Check() = %+v, want %+v", got, want)
 			}
 		})
@@ -121,23 +137,26 @@ func TestEnvFileHidesDockerOutput(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
+					if output, ok := checkResponse(args); ok {
+						return output, nil
+					}
 					if args[0] == "create" {
 						return "full-id", tt.createErr
 					}
 					return "", fail(args[0], "error: "+secret)
 				}}
-				_, err := measure.Startup(t.Context(), client, measure.Config{
+				_, err := measure.Repeat(t.Context(), client, measure.Config{
 					Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second, EnvFile: tt.envFile,
-				})
+				}, 1, func(int, measure.StartupResult) {})
 				var cleanupErr *measure.CleanupError
 				if !errors.As(err, &cleanupErr) {
-					t.Fatalf("Startup() error = %v, want a joined cleanup error", err)
+					t.Fatalf("Repeat() error = %v, want a joined cleanup error", err)
 				}
 				if got := strings.Contains(err.Error(), secret); got != tt.wantSecret {
 					t.Errorf("error contains docker output = %v, want %v: %v", got, tt.wantSecret, err)
 				}
 				if !strings.Contains(err.Error(), tt.wantReason) {
-					t.Errorf("Startup() error = %v, want reason %q", err, tt.wantReason)
+					t.Errorf("Repeat() error = %v, want reason %q", err, tt.wantReason)
 				}
 			})
 		})
@@ -311,9 +330,10 @@ func TestEndpointIsPinned(t *testing.T) {
 					if !connected {
 						return "", errors.New("connection failed")
 					}
+					if output, ok := checkResponse(args); ok {
+						return output, nil
+					}
 					switch args[0] {
-					case "version", "image":
-						return "sha256:image", nil
 					case "create":
 						current, connected = second, !tt.disconnect
 						name := args[slices.Index(args, "--name")+1]
@@ -348,14 +368,15 @@ func TestCommandTimeout(t *testing.T) {
 	unresponsive := func(command string) *Client {
 		return &Client{run: func(ctx context.Context, _ string, args ...string) (string, error) {
 			if !strings.HasPrefix(strings.Join(args, " "), command) {
-				return "unix:///var/run/docker.sock", nil
+				output, _ := checkResponse(args)
+				return output, nil
 			}
 			<-ctx.Done()
 			return "", &commandError{command: args[0], err: ctx.Err()}
 		}}
 	}
 	check := func(ctx context.Context, c *Client) error {
-		_, err := c.Check(ctx, "api:local", "")
+		_, err := c.Check(ctx, measure.Config{Image: "api:local"})
 		return err
 	}
 	tests := []struct {
@@ -365,6 +386,7 @@ func TestCommandTimeout(t *testing.T) {
 	}{
 		{command: "context inspect", call: check, want: commandTimeout},
 		{command: "version", call: check, want: commandTimeout},
+		{command: "info", call: check, want: commandTimeout},
 		{command: "image inspect", call: check, want: commandTimeout},
 		{command: "create", want: commandTimeout, call: func(ctx context.Context, c *Client) error {
 			_, err := c.Create(ctx, measure.Spec{Run: testRun, Image: "api:local", Port: 8080})
@@ -625,10 +647,6 @@ func TestStartupRemovesContainerCreatedLate(t *testing.T) {
 				daemon := &fakeDaemon{}
 				client := &Client{run: func(ctx context.Context, _ string, args ...string) (string, error) {
 					switch args[0] {
-					case "context":
-						return "unix:///var/run/docker.sock", nil
-					case "version", "image":
-						return "ok", nil
 					case "create":
 						if tt.hang {
 							<-ctx.Done()

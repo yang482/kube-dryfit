@@ -7,9 +7,10 @@ import (
 	"github.com/yang482/kube-dryfit/internal/measure"
 )
 
-const (
-	minReadyRuns = 3
+// MinReadyRuns는 추천에 필요한 준비 성공 횟수다.
+const MinReadyRuns = 3
 
+const (
 	safetyFactor = 2
 	minWait      = 30 * time.Second
 	probePeriod  = 5 * time.Second
@@ -49,8 +50,11 @@ type StartupProbe struct {
 	Timeout          time.Duration
 	FailureThreshold int
 
-	// Slowest는 가장 느린 준비 시간이고, Wait는 여유와 최솟값을 적용해 기다리려는 시간이다.
+	// Wait는 Slowest의 Factor배와 MinWait 중 큰 값이다.
+	// Slowest는 가장 느린 준비 시간을 밀리초로 올림한 값이다. 표시한 숫자로 같은 결과를 계산할 수 있다.
 	Slowest time.Duration
+	Factor  int
+	MinWait time.Duration
 	Wait    time.Duration
 }
 
@@ -67,21 +71,24 @@ func Startup(report measure.Report) (StartupProbe, []Reason) {
 		return StartupProbe{}, reasons
 	}
 
-	wait := max(stats.Max*safetyFactor, minWait)
+	slowest := measure.CeilMillisecond(stats.Max)
+	wait := max(slowest*safetyFactor, minWait)
 	return StartupProbe{
 		Period:           probePeriod,
 		Timeout:          probeTimeout,
 		FailureThreshold: int((wait + probePeriod - 1) / probePeriod),
-		Slowest:          stats.Max,
+		Slowest:          slowest,
+		Factor:           safetyFactor,
+		MinWait:          minWait,
 		Wait:             wait,
 	}, nil
 }
 
 func holdReasons(report measure.Report, stats measure.Stats) []Reason {
 	found := map[Reason]bool{
-		CPUNotSpecified:    !report.Limits.MilliCPU.Specified,
-		MemoryNotSpecified: !report.Limits.MemoryBytes.Specified,
-		TooFewReadyRuns:    report.Ready() < minReadyRuns,
+		CPUNotSpecified:    !report.Config.Limits.MilliCPU.Specified,
+		MemoryNotSpecified: !report.Config.Limits.MemoryBytes.Specified,
+		TooFewReadyRuns:    report.Ready() < MinReadyRuns,
 		LargeSpread:        stats.Max-stats.Min >= spreadDifference && stats.Max >= stats.Min*spreadRatio,
 	}
 	for _, run := range report.Runs {

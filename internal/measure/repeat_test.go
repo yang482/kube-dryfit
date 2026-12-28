@@ -74,6 +74,17 @@ func TestReportStats(t *testing.T) {
 	}
 }
 
+func TestCeilMillisecond(t *testing.T) {
+	const ms = time.Millisecond
+	for value, want := range map[time.Duration]time.Duration{
+		0: 0, 1: ms, ms: ms, ms + 1: 2 * ms, -1: 0, -ms: -ms, -ms - 1: -ms,
+	} {
+		if got := CeilMillisecond(value); got != want {
+			t.Errorf("CeilMillisecond(%d) = %v, want %v", value, got, want)
+		}
+	}
+}
+
 func TestRepeatContinuesAfterAppFailure(t *testing.T) {
 	server := startServer(t, func(http.ResponseWriter, *http.Request) {})
 	runtime := &fakeRuntime{state: State{ExitCode: 7}}
@@ -97,8 +108,8 @@ func TestRepeatContinuesAfterAppFailure(t *testing.T) {
 	if want := []string{"sha256:sample", "sha256:sample", "sha256:sample"}; !slices.Equal(runtime.images, want) {
 		t.Errorf("created images = %q, want %q", runtime.images, want)
 	}
-	if report.Image != "sample:local" || report.ImageID != "sha256:sample" {
-		t.Errorf("reported image = %q (%q)", report.Image, report.ImageID)
+	if report.Config.Image != "sample:local" || report.Target.ImageID != "sha256:sample" {
+		t.Errorf("reported image = %q (%q)", report.Config.Image, report.Target.ImageID)
 	}
 	if len(runtime.removed) != 3 || runtime.removed[0] == runtime.removed[1] {
 		t.Errorf("removed runs = %v, want three distinct runs", runtime.removed)

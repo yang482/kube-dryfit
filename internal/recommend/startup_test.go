@@ -17,10 +17,10 @@ func ready(after time.Duration) measure.StartupResult {
 // reportOf는 자원 조건을 모두 지정한 기록을 만든다.
 func reportOf(runs ...measure.StartupResult) measure.Report {
 	return measure.Report{
-		Limits: measure.Limits{
+		Config: measure.Config{Limits: measure.Limits{
 			MilliCPU:    measure.Limit{Specified: true, Value: 500},
 			MemoryBytes: measure.Limit{Specified: true, Value: 768 << 20},
-		},
+		}},
 		Requested: len(runs),
 		Runs:      runs,
 	}
@@ -30,12 +30,14 @@ func TestStartupCandidate(t *testing.T) {
 	tests := []struct {
 		name          string
 		slowest       time.Duration
+		wantSlowest   time.Duration // 비어 있으면 slowest와 같다.
 		wantWait      time.Duration
 		wantThreshold int
 	}{
 		{name: "minimum", slowest: second, wantWait: 30 * second, wantThreshold: 6},
 		{name: "at minimum", slowest: 15 * second, wantWait: 30 * second, wantThreshold: 6},
-		{name: "just above minimum", slowest: 15*second + 1, wantWait: 30*second + 2, wantThreshold: 7},
+		{name: "just above minimum", slowest: 15*second + 1, wantSlowest: 15001 * time.Millisecond, wantWait: 30002 * time.Millisecond, wantThreshold: 7},
+		{name: "one millisecond above minimum", slowest: 15001 * time.Millisecond, wantWait: 30002 * time.Millisecond, wantThreshold: 7},
 		{name: "rounded up", slowest: 21 * second, wantWait: 42 * second, wantThreshold: 9},
 		{name: "exact multiple", slowest: 40 * second, wantWait: 80 * second, wantThreshold: 16},
 		{name: "fraction", slowest: 39400 * time.Millisecond, wantWait: 78800 * time.Millisecond, wantThreshold: 16},
@@ -48,9 +50,12 @@ func TestStartupCandidate(t *testing.T) {
 			if len(reasons) != 0 {
 				t.Fatalf("Startup() reasons = %v, want none", reasons)
 			}
+			if tt.wantSlowest == 0 {
+				tt.wantSlowest = tt.slowest
+			}
 			want := StartupProbe{
 				Period: 5 * second, Timeout: second, FailureThreshold: tt.wantThreshold,
-				Slowest: tt.slowest, Wait: tt.wantWait,
+				Slowest: tt.wantSlowest, Factor: 2, MinWait: 30 * second, Wait: tt.wantWait,
 			}
 			if got != want {
 				t.Errorf("Startup() = %+v, want %+v", got, want)
@@ -63,8 +68,9 @@ func TestStartupCandidate(t *testing.T) {
 }
 
 func TestStartupHolds(t *testing.T) {
-	redirect := ready(second)
-	redirect.LastStatus = 302
+	redirect, highestRedirect := ready(second), ready(second)
+	redirect.LastStatus = 300
+	highestRedirect.LastStatus = 399
 	lastSuccess := ready(second)
 	lastSuccess.LastStatus = 299
 	wrongCPU, wrongMemory, clock := ready(second), ready(second), ready(second)
@@ -75,9 +81,9 @@ func TestStartupHolds(t *testing.T) {
 	timedOut := measure.StartupResult{Outcome: measure.TimedOut, LastStatus: 503}
 
 	noLimits := reportOf(ready(second), ready(second), ready(second))
-	noLimits.Limits = measure.Limits{}
+	noLimits.Config.Limits = measure.Limits{}
 	explicitNone := noLimits
-	explicitNone.Limits = measure.Limits{MilliCPU: measure.Limit{Specified: true}, MemoryBytes: measure.Limit{Specified: true}}
+	explicitNone.Config.Limits = measure.Limits{MilliCPU: measure.Limit{Specified: true}, MemoryBytes: measure.Limit{Specified: true}}
 	seconds := func(values ...float64) measure.Report {
 		var runs []measure.StartupResult
 		for _, value := range values {
@@ -97,6 +103,8 @@ func TestStartupHolds(t *testing.T) {
 		{name: "one exit among enough runs", report: reportOf(ready(second), exited, ready(second), ready(second)), want: []Reason{AppExited}},
 		{name: "one timeout among enough runs", report: reportOf(ready(second), ready(second), ready(second), timedOut), want: []Reason{AppTimedOut}},
 		{name: "redirect", report: reportOf(ready(second), redirect, ready(second)), want: []Reason{Redirected}},
+		{name: "highest redirect status", report: reportOf(ready(second), ready(second), highestRedirect), want: []Reason{Redirected}},
+		{name: "every limit mismatched", report: reportOf(wrongCPU, wrongCPU, wrongMemory), want: []Reason{LimitMismatch}},
 		{name: "last non-redirect status", report: reportOf(ready(second), lastSuccess, ready(second))},
 		{name: "limits not specified", report: noLimits, want: []Reason{CPUNotSpecified, MemoryNotSpecified}},
 		{name: "limits explicitly none", report: explicitNone},

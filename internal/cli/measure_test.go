@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yang482/kube-dryfit/internal/measure"
+	"github.com/yang482/kube-dryfit/internal/output"
 )
 
 func TestParseArgs(t *testing.T) {
@@ -21,7 +24,7 @@ func TestParseArgs(t *testing.T) {
 	}
 	want := options{
 		config: measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait},
-		runs:   3,
+		runs:   3, language: output.English,
 	}
 	shortWait := want
 	shortWait.config.MaxWait = 3 * time.Second
@@ -39,6 +42,8 @@ func TestParseArgs(t *testing.T) {
 	environment.config.Network, environment.config.EnvFile = "test", envFile
 	keepFailed := want
 	keepFailed.config.KeepFailed = true
+	korean := want
+	korean.language = output.Korean
 	oneRun := want
 	oneRun.runs = 1
 
@@ -63,6 +68,8 @@ func TestParseArgs(t *testing.T) {
 		{name: "env file is a directory", args: with("--env-file", directory), wantErr: true},
 		{name: "empty env file name", args: with("--env-file", ""), wantErr: true},
 		{name: "keep failed", args: with("--keep-failed"), want: keepFailed},
+		{name: "korean", args: with("--lang", "ko"), want: korean},
+		{name: "unknown language", args: with("--lang", "ja"), wantErr: true},
 		{name: "one run", args: with("--runs", "1"), want: oneRun},
 		{name: "zero runs", args: with("--runs", "0"), wantErr: true},
 		{name: "negative runs", args: with("--runs", "-1"), wantErr: true},
@@ -104,44 +111,6 @@ func TestParseArgsHelp(t *testing.T) {
 	}
 }
 
-func TestExitCode(t *testing.T) {
-	cleanupErr := &measure.CleanupError{Container: "kube-dryfit-test", Err: errors.New("remove failed")}
-	kept := measure.Report{Runs: []measure.StartupResult{{Outcome: measure.Exited, KeptID: "kept-id"}}}
-	tests := []struct {
-		name        string
-		report      measure.Report
-		held        bool
-		err         error
-		interrupted bool
-		want        int
-	}{
-		{name: "recommended", want: exitOK},
-		{name: "held", held: true, want: exitNotReady},
-		{name: "runtime error", held: true, err: errors.New("connection failed"), want: exitError},
-		{name: "interrupted", held: true, err: context.Canceled, interrupted: true, want: exitInterrupted},
-		{name: "interrupted during last cleanup", interrupted: true, want: exitInterrupted},
-		{name: "interrupted after keeping", report: kept, held: true, interrupted: true, want: exitNotReady},
-		{name: "cleanup failed after exit", held: true, err: cleanupErr, want: exitError},
-		{
-			name: "cleanup failed after interrupt", held: true,
-			err: errors.Join(context.Canceled, cleanupErr), interrupted: true, want: exitError,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if tt.interrupted {
-				cancel()
-			}
-			if got := exitCode(ctx, tt.report, tt.held, tt.err); got != tt.want {
-				t.Errorf("exitCode() = %d, want %d", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestRunUsage(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -171,141 +140,223 @@ func TestRunUsage(t *testing.T) {
 	}
 }
 
-// cancelledRuntime은 이미지 확인 중에 중단된 상황을 재현한다. 다른 동작은 호출되지 않아야 한다.
-type cancelledRuntime struct {
-	measure.Runtime
-	cancel context.CancelFunc
+// fakeRuntime은 항상 준비되거나 바로 종료되는 앱을 재현한다.
+type fakeRuntime struct {
+	address string // 비어 있으면 앱이 바로 종료된다.
+	created int
+	// before는 회차 번호를 받아 생성 직전에 호출된다.
+	before    func(run int) error
+	removeErr func(run int) error
 }
 
-func (r cancelledRuntime) Check(ctx context.Context, _, _ string) (measure.Target, error) {
-	r.cancel()
-	return measure.Target{}, ctx.Err()
+func newReadyRuntime(t *testing.T) *fakeRuntime {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(server.Close)
+	return &fakeRuntime{address: strings.TrimPrefix(server.URL, "http://")}
 }
 
-func TestRunInterrupted(t *testing.T) {
+func (f *fakeRuntime) Check(ctx context.Context, _ measure.Config) (measure.Target, error) {
+	return measure.Target{ImageID: "sha256:abc"}, ctx.Err()
+}
+
+func (f *fakeRuntime) Create(ctx context.Context, _ measure.Spec) (string, error) {
+	f.created++
+	if f.before != nil {
+		if err := f.before(f.created); err != nil {
+			return "", err
+		}
+	}
+	return "container-id", ctx.Err()
+}
+
+func (f *fakeRuntime) Start(context.Context, string) error { return nil }
+
+func (f *fakeRuntime) Inspect(context.Context, string, int) (measure.State, error) {
+	return measure.State{Running: f.address != "", ExitCode: 1, StartedAt: time.Now(), Address: f.address}, nil
+}
+
+func (f *fakeRuntime) Wait(ctx context.Context, _ string) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (f *fakeRuntime) Remove(context.Context, measure.Run, bool) error {
+	if f.removeErr != nil {
+		return f.removeErr(f.created)
+	}
+	return nil
+}
+
+func (f *fakeRuntime) Preserve(context.Context, measure.Run) (string, error) { return "kept-id", nil }
+
+func measureArgs(extra ...string) []string {
+	return append([]string{"measure", "--image", "api:local", "--port", "8080", "--path", "/ready", "--cpu", "none", "--memory", "none"}, extra...)
+}
+
+const (
+	candidateField = "failureThreshold: 6"
+	heldText       = "no startupProbe recommendation:"
+)
+
+func TestRunRecommends(t *testing.T) {
+	for language, comment := range map[string]string{
+		"en": "# Single-instance measurement; concurrent startup not verified\n",
+		"ko": "# 단독 실행 기준, 동시 시작 미검증\n",
+	} {
+		t.Run(language, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if got := Run(t.Context(), measureArgs("--lang", language), newReadyRuntime(t), &stdout, &stderr); got != exitOK {
+				t.Fatalf("Run() = %d, want %d\n%s", got, exitOK, stderr.String())
+			}
+			_, yaml, found := strings.Cut(stdout.String(), comment)
+			if !found || !strings.Contains(yaml, "startupProbe:\n") || !strings.HasSuffix(yaml, candidateField+"\n") {
+				t.Errorf("stdout = %q, want to end with yaml", stdout.String())
+			}
+		})
+	}
+}
+
+// 후보를 계산할 만큼 성공했더라도 측정을 마치지 못했으면 추천하지 않는다.
+func TestRunStopsWithoutRecommendation(t *testing.T) {
+	errRuntime := errors.New("runtime failed")
+	tests := []struct {
+		name       string
+		runs       string
+		setup      func(*fakeRuntime, context.CancelFunc)
+		want       int
+		wantStderr string
+	}{
+		{
+			name: "runtime error", runs: "5", want: exitError, wantStderr: "error: run 4: create container: runtime failed",
+			setup: func(f *fakeRuntime, _ context.CancelFunc) {
+				f.before = func(run int) error {
+					if run == 4 {
+						return errRuntime
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "last cleanup failed", runs: "3", want: exitError, wantStderr: "docker ps --all",
+			setup: func(f *fakeRuntime, _ context.CancelFunc) {
+				f.removeErr = func(run int) error {
+					if run == 3 {
+						return errRuntime
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "interrupted", runs: "5", want: exitInterrupted, wantStderr: "interrupted;",
+			setup: func(f *fakeRuntime, cancel context.CancelFunc) {
+				f.before = func(run int) error {
+					if run == 4 {
+						cancel()
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "interrupted during last cleanup", runs: "3", want: exitInterrupted, wantStderr: "interrupted;",
+			setup: func(f *fakeRuntime, cancel context.CancelFunc) {
+				f.removeErr = func(run int) error {
+					if run == 3 {
+						cancel()
+					}
+					return nil
+				}
+			},
+		},
+		{
+			name: "cleanup failed after interrupt", runs: "5", want: exitError, wantStderr: "docker ps --all",
+			setup: func(f *fakeRuntime, cancel context.CancelFunc) {
+				f.removeErr = func(run int) error {
+					if run == 3 {
+						cancel()
+						return errRuntime
+					}
+					return nil
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			runtime := newReadyRuntime(t)
+			tt.setup(runtime, cancel)
+			var stdout, stderr bytes.Buffer
+			if got := Run(ctx, measureArgs("--runs", tt.runs), runtime, &stdout, &stderr); got != tt.want {
+				t.Errorf("Run() = %d, want %d", got, tt.want)
+			}
+			if !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)
+			}
+			if !strings.Contains(stdout.String(), "3 completed, 3 ready") {
+				t.Errorf("stdout = %q, want the partial record", stdout.String())
+			}
+			if strings.Contains(stdout.String(), "failureThreshold") || strings.Contains(stdout.String(), heldText) {
+				t.Errorf("stdout = %q, want no recommendation or reasons", stdout.String())
+			}
+		})
+	}
+}
+
+func TestRunHolds(t *testing.T) {
+	tests := []struct {
+		name          string
+		args          []string
+		wantCompleted string
+		wantStderr    string
+	}{
+		{name: "app failed", args: measureArgs(), wantCompleted: "3 requested, 3 completed"},
+		{name: "kept container", args: measureArgs("--keep-failed"), wantCompleted: "3 requested, 1 completed", wantStderr: "docker rm -v kept-id"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if got := Run(t.Context(), tt.args, &fakeRuntime{}, &stdout, &stderr); got != exitNotReady {
+				t.Errorf("Run() = %d, want %d", got, exitNotReady)
+			}
+			if !strings.Contains(stdout.String(), tt.wantCompleted) || !strings.Contains(stdout.String(), heldText) ||
+				strings.Contains(stdout.String(), "failureThreshold") {
+				t.Errorf("stdout = %q, want %q and reasons without yaml", stdout.String(), tt.wantCompleted)
+			}
+			if !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Errorf("stderr = %q, want %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestRunInterruptedBeforeStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	cancel()
 	var stdout, stderr bytes.Buffer
-	args := []string{"measure", "--image", "api:local", "--port", "8080", "--path", "/ready"}
-
-	if got := Run(ctx, args, cancelledRuntime{cancel: cancel}, &stdout, &stderr); got != exitInterrupted {
+	if got := Run(ctx, measureArgs(), &fakeRuntime{}, &stdout, &stderr); got != exitInterrupted {
 		t.Errorf("Run() = %d, want %d", got, exitInterrupted)
 	}
 	if !strings.Contains(stderr.String(), "interrupted;") || strings.Contains(stderr.String(), "error:") {
 		t.Errorf("stderr = %q, want only an interruption notice", stderr.String())
 	}
 	if stdout.Len() != 0 {
-		t.Errorf("stdout = %q, want no result or recommendation", stdout.String())
+		t.Errorf("stdout = %q, want empty", stdout.String())
 	}
 }
 
-// exitedRuntime은 바로 종료되는 앱과 컨테이너 보존을 재현한다.
-type exitedRuntime struct{ measure.Runtime }
-
-func (exitedRuntime) Check(context.Context, string, string) (measure.Target, error) {
-	return measure.Target{ImageID: "sha256:abc"}, nil
-}
-func (exitedRuntime) Create(context.Context, measure.Spec) (string, error) { return "kept-id", nil }
-func (exitedRuntime) Start(context.Context, string) error                  { return nil }
-func (exitedRuntime) Inspect(context.Context, string, int) (measure.State, error) {
-	return measure.State{ExitCode: 1}, nil
-}
-func (exitedRuntime) Preserve(context.Context, measure.Run) (string, error) { return "kept-id", nil }
-
-func TestRunKeepsFailedContainer(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	args := []string{"measure", "--image", "api:local", "--port", "8080", "--path", "/ready", "--keep-failed"}
-	if got := Run(t.Context(), args, exitedRuntime{}, &stdout, &stderr); got != exitNotReady {
-		t.Errorf("Run() = %d, want %d", got, exitNotReady)
-	}
-	for _, want := range []string{"environment variables and logs", "docker logs kept-id", "docker rm -v kept-id"} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Errorf("stderr = %q, want %q", stderr.String(), want)
-		}
-	}
-	if !strings.Contains(stdout.String(), "3 requested, 1 completed") {
-		t.Errorf("stdout = %q, want to stop after the first run", stdout.String())
-	}
-	if !strings.Contains(stdout.String(), "no startupProbe recommendation:") || strings.Contains(stdout.String(), "failureThreshold") {
-		t.Errorf("stdout = %q, want reasons without a candidate", stdout.String())
-	}
-}
-
-func readyResult(after time.Duration) measure.StartupResult {
-	return measure.StartupResult{Outcome: measure.Ready, LastStatus: 200, ReadyAfter: after, HostElapsed: after + 100*time.Millisecond}
-}
-
-func TestDescribe(t *testing.T) {
-	tests := []struct {
-		name   string
-		result measure.StartupResult
-		want   string
-	}{
-		{name: "ready", result: readyResult(1500 * time.Millisecond), want: "ready after 1.50s (HTTP 200, host elapsed 1.60s)"},
-		{
-			name:   "exited",
-			result: measure.StartupResult{Outcome: measure.Exited, ExitCode: 7, LastError: errors.New("EOF")},
-			want:   "app exited before becoming ready (exit code 7, last HTTP error: EOF)",
-		},
-		{
-			name:   "timed out",
-			result: measure.StartupResult{Outcome: measure.TimedOut, LastStatus: 503},
-			want:   "app did not become ready within the maximum wait, last HTTP status: 503",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := describe(tt.result); got != tt.want {
-				t.Errorf("describe() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestPrintSummary(t *testing.T) {
-	wrongCPU := readyResult(500 * time.Millisecond)
-	wrongCPU.CPUUnconfirmed = true
-	tests := []struct {
-		name   string
-		report measure.Report
-		want   string
-	}{
-		{name: "not started", report: measure.Report{Image: "api:local", Requested: 3}},
-		{
-			name: "partial failure",
-			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 5, Limits: measure.Limits{MilliCPU: measure.Limit{Specified: true, Value: 500}}, Runs: []measure.StartupResult{
-				readyResult(8200 * time.Millisecond), readyResult(8500 * time.Millisecond), {Outcome: measure.TimedOut},
-			}},
-			want: "image: api:local (sha256:abc)\nrequested limits: cpu 500m, memory not specified\n" +
-				"runs: 5 requested, 3 completed, 2 ready, 1 failed\n" +
-				"startup time: min 8.20s, median 8.35s, max 8.50s (samples: 2)\n",
-		},
-		{
-			name: "limit mismatch",
-			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 2, Runs: []measure.StartupResult{
-				readyResult(time.Second), wrongCPU,
-			}},
-			want: "image: api:local (sha256:abc)\nrequested limits: cpu not specified, memory not specified\n" +
-				"runs: 2 requested, 2 completed, 2 ready, 0 failed\n" +
-				"excluded from statistics: 1 ready runs with unreliable conditions\n" +
-				"startup time: min 1.00s, median 1.00s, max 1.00s (samples: 1)\n",
-		},
-		{
-			name:   "no runs",
-			report: measure.Report{Image: "api:local", ImageID: "sha256:abc", Requested: 1},
-			want: "image: api:local (sha256:abc)\nrequested limits: cpu not specified, memory not specified\nruns: 1 requested, 0 completed, 0 ready, 0 failed\n" +
-				"startup time: no usable samples\n",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var output bytes.Buffer
-			printSummary(&output, tt.report)
-			if output.String() != tt.want {
-				t.Errorf("printSummary() = %q, want %q", output.String(), tt.want)
-			}
-		})
+// 컨테이너를 남긴 뒤에 온 중단 신호로 정리가 끝났다고 알리지 않는다.
+func TestMeasurementCodeAfterKeeping(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	kept := measure.Report{Runs: []measure.StartupResult{{Outcome: measure.Exited, KeptID: "kept-id"}}}
+	if got := measurementCode(ctx, kept, nil); got != exitOK {
+		t.Errorf("measurementCode() = %d, want %d", got, exitOK)
 	}
 }

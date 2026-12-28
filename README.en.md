@@ -4,7 +4,7 @@
 
 kube-dryfit is an offline CLI, currently under development, that runs your app before deployment to gather evidence for choosing Kubernetes settings. Its first goal is to measure how long a single-container HTTP app takes to become ready, then suggest a `startupProbe` configuration and show how it was calculated.
 
-**The project is at an early stage, and it can take repeated HTTP readiness measurements and calculate a candidate `startupProbe` configuration.** YAML output is planned.
+**The project is at an early stage, and the first prototype takes repeated HTTP readiness measurements and recommends a `startupProbe` configuration as YAML.** Comparing concurrent startups is planned.
 
 ## Run it from source
 
@@ -17,7 +17,7 @@ docker build -t sample-app:local testdata/sample-app
 go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /ready --cpu 500m --memory 64Mi
 ```
 
-Each run measures the time to readiness in a new container. The output shows individual results along with the minimum, median, and maximum, followed by a candidate `startupProbe` configuration with its basis, or the reasons for withholding one. A recommendation requires `--cpu`, `--memory`, and at least 3 runs. Containers used for the measurement are removed automatically.
+Each run measures the time to readiness in a new container. The output shows individual results along with the minimum, median, and maximum, followed by the calculation and a `startupProbe` YAML snippet, or the reasons for withholding one. Add the snippet to the matching container under `spec.template.spec.containers[]` in your Deployment. A recommendation requires `--cpu`, `--memory`, and at least 3 runs. Containers used for the measurement are removed automatically.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -28,6 +28,7 @@ Each run measures the time to readiness in a new container. The output shows ind
 | `--runs` | `3` | Number of runs, from 1 to 100 |
 | `--max-wait` | `120s` | Maximum time to wait for the app to become ready in each run |
 | `--keep-failed` | Off | Stop measuring at the first run where the app does not become ready and keep that container stopped; it can contain environment variables and logs |
+| `--lang` | `en` | Language for results and guidance: `en` or `ko` |
 
 Exit codes follow the [development conventions](docs/convention.md#출력과-종료-코드) (in Korean).
 
@@ -35,7 +36,7 @@ Exit codes follow the [development conventions](docs/convention.md#출력과-종
 
 The time an app takes to start accepting requests depends on its CPU limit, the machine, and how many containers start at once. Reusing settings from another environment can cause an app that would have started normally to be restarted. kube-dryfit aims to measure under the conditions you will actually deploy with.
 
-## Planned behavior of the first prototype
+## How the first prototype works
 
 1. Run a locally available image through the Docker CLI. Images are never pulled during measurement.
 2. Measure the time from container start to the first successful HTTP response several times, under the CPU and memory limits you specify.

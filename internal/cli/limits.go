@@ -81,25 +81,3 @@ func parseDigits(value string) (int64, error) {
 	}
 	return number, nil
 }
-
-func formatCPU(limit measure.Limit) string {
-	return formatLimit(limit, strconv.FormatInt(limit.Value, 10)+"m")
-}
-
-func formatMemory(limit measure.Limit) string {
-	if limit.Value%gibibyte == 0 {
-		return formatLimit(limit, strconv.FormatInt(limit.Value/gibibyte, 10)+"Gi")
-	}
-	return formatLimit(limit, strconv.FormatInt(limit.Value/mebibyte, 10)+"Mi")
-}
-
-func formatLimit(limit measure.Limit, value string) string {
-	switch {
-	case !limit.Specified:
-		return "not specified"
-	case limit.Value == 0:
-		return unlimited
-	default:
-		return value
-	}
-}

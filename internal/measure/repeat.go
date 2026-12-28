@@ -9,9 +9,10 @@ import (
 
 // Report는 반복 측정의 기록이다. 중간에 멈추면 그때까지 끝난 회차만 담는다.
 type Report struct {
-	Image     string
-	ImageID   string
-	Limits    Limits
+	// Config는 요청한 조건이다. 이미지와 네트워크는 입력한 이름 그대로다.
+	Config Config
+	// Target은 확인한 대상과 환경이다. 측정을 시작하지 못했으면 비어 있다.
+	Target    Target
 	Requested int
 	// Runs는 결과를 얻은 회차를 실행한 순서대로 담는다.
 	Runs []StartupResult
@@ -28,13 +29,13 @@ type Stats struct {
 // 실패한 컨테이너를 남겼으면 오류 없이 멈춘다.
 // onRun은 회차의 결과를 얻을 때마다 1부터 센 회차 번호와 함께 호출된다.
 func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, onRun func(int, StartupResult)) (Report, error) {
-	report := Report{Image: cfg.Image, Limits: cfg.Limits, Requested: runs}
-	target, err := runtime.Check(ctx, cfg.Image, cfg.Network)
+	report := Report{Config: cfg, Requested: runs}
+	target, err := runtime.Check(ctx, cfg)
 	if err != nil {
 		return report, fmt.Errorf("check runtime: %w", err)
 	}
 	// 도중에 이름이 다른 대상으로 바뀌어도 결과가 섞이지 않도록 ID로 실행한다.
-	report.ImageID = target.ImageID
+	report.Target = target
 	cfg.Image, cfg.Network = target.ImageID, target.NetworkID
 
 	for number := 1; number <= runs; number++ {
@@ -54,6 +55,15 @@ func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, onRun fu
 		}
 	}
 	return report, nil
+}
+
+// CeilMillisecond는 밀리초로 올림한다. 추천 계산과 화면 표시가 같은 숫자를 쓰게 한다.
+func CeilMillisecond(d time.Duration) time.Duration {
+	rounded := d.Truncate(time.Millisecond) // 0에 가까운 쪽으로 버리므로 음수는 이미 올림이다.
+	if rounded < d {
+		rounded += time.Millisecond
+	}
+	return rounded
 }
 
 // Ready는 앱이 준비된 회차 수를 센다.

@@ -18,7 +18,7 @@ import (
 
 const (
 	labelManaged = "io.kube-dryfit.managed"
-	labelRunID   = "io.kube-dryfit.run-id"
+	labelRunID   = measure.LabelRunID
 
 	loopback = "127.0.0.1"
 
@@ -39,13 +39,15 @@ const (
 )
 
 // Client는 docker 명령을 실행하는 measure.Runtime 구현이다.
+// host와 showStderr는 Check에서만 바뀌고 정리가 끝날 때까지 유지된다.
 type Client struct {
 	// run은 host의 데몬에 docker 명령을 실행한다. host가 비어 있으면 docker가 연결 대상을 고른다.
 	run func(ctx context.Context, host string, args ...string) (string, error)
 	// host는 Check에서 확인한 연결 주소다. 도중에 docker 설정이 바뀌어도 같은 데몬에서 생성하고 정리한다.
 	host string
-	// hideStderr는 docker의 오류 원문에 환경 변수 파일의 내용이 섞일 수 있음을 뜻한다.
-	hideStderr bool
+	// showStderr가 거짓이면 docker의 오류 원문을 숨긴다.
+	// 원문에 환경 변수 파일의 내용이 섞일 수 있으므로 그 파일을 쓰지 않는 것을 확인했을 때만 참이다.
+	showStderr bool
 }
 
 var _ measure.Runtime = (*Client)(nil)
@@ -111,7 +113,7 @@ func runDocker(ctx context.Context, host string, args ...string) (string, error)
 func (c *Client) execute(ctx context.Context, args ...string) (string, error) {
 	output, err := c.run(ctx, c.host, args...)
 	var commandErr *commandError
-	if c.hideStderr && errors.As(err, &commandErr) {
+	if !c.showStderr && errors.As(err, &commandErr) {
 		commandErr.hidden = true
 	}
 	return output, err
@@ -129,45 +131,85 @@ func (c *Client) command(ctx context.Context, args ...string) (string, error) {
 	return output, err
 }
 
-// Check는 로컬 데몬에 연결되는지 확인하고 로컬 이미지와 네트워크의 ID를 반환한다.
+// Check는 로컬 데몬에 연결되는지 확인하고 로컬 이미지와 네트워크, 데몬의 환경을 조회한다.
 // 이미지를 내려받거나 네트워크를 만들지 않는다.
-func (c *Client) Check(ctx context.Context, image, network string) (measure.Target, error) {
+func (c *Client) Check(ctx context.Context, cfg measure.Config) (measure.Target, error) {
+	// 사전 확인은 환경 변수 파일을 읽지 않으므로 원문을 보여줄 수 있다.
+	c.host, c.showStderr = "", true
+	defer func() { c.showStderr = cfg.EnvFile == "" }()
+
 	if err := c.checkEndpoint(ctx); err != nil {
 		return measure.Target{}, err
 	}
-	if _, err := c.command(ctx, "version", "--format", "{{.Server.Version}}"); err != nil {
+	var server struct {
+		Version string `json:"version"`
+		OS      string `json:"os"`
+		Arch    string `json:"arch"`
+	}
+	if err := c.query(ctx, &server, "version",
+		"--format", `{"version":{{json .Server.Version}},"os":{{json .Server.Os}},"arch":{{json .Server.Arch}}}`); err != nil {
 		return measure.Target{}, fmt.Errorf("connect to docker daemon: %w", err)
 	}
-	id, err := c.command(ctx, "image", "inspect", "--format", "{{.Id}}", image)
-	if err != nil {
-		return measure.Target{}, fmt.Errorf("find local image %q: %w", image, err)
+	var host struct {
+		CPUs   int   `json:"cpus"`
+		Memory int64 `json:"memory"`
 	}
-	if id == "" {
-		return measure.Target{}, fmt.Errorf("find local image %q: docker returned no image id", image)
+	if err := c.query(ctx, &host, "info", "--format", `{"cpus":{{json .NCPU}},"memory":{{json .MemTotal}}}`); err != nil {
+		return measure.Target{}, fmt.Errorf("read docker host: %w", err)
 	}
-	target := measure.Target{ImageID: id}
-	if network != "" {
-		if target.NetworkID, err = c.findNetwork(ctx, network); err != nil {
-			return measure.Target{}, fmt.Errorf("find network %q: %w", network, err)
+	var image struct {
+		ID   string `json:"id"`
+		OS   string `json:"os"`
+		Arch string `json:"arch"`
+	}
+	if err := c.query(ctx, &image, "image", "inspect",
+		"--format", `{"id":{{json .Id}},"os":{{json .Os}},"arch":{{json .Architecture}}}`, cfg.Image); err != nil {
+		return measure.Target{}, fmt.Errorf("find local image %q: %w", cfg.Image, err)
+	}
+	if image.ID == "" {
+		return measure.Target{}, fmt.Errorf("find local image %q: docker returned no image id", cfg.Image)
+	}
+
+	target := measure.Target{
+		ImageID:       image.ID,
+		ImagePlatform: image.OS + "/" + image.Arch,
+		Runtime:       "Docker " + server.Version,
+		HostPlatform:  server.OS + "/" + server.Arch,
+		HostCPUs:      host.CPUs,
+		HostMemory:    host.Memory,
+	}
+	if cfg.Network != "" {
+		id, err := c.findNetwork(ctx, cfg.Network)
+		if err != nil {
+			return measure.Target{}, fmt.Errorf("find network %q: %w", cfg.Network, err)
 		}
+		target.NetworkID = id
 	}
 	return target, nil
 }
 
+// query는 JSON을 출력하는 docker 명령의 결과를 result에 담는다.
+func (c *Client) query(ctx context.Context, result any, args ...string) error {
+	output, err := c.command(ctx, args...)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(output), result); err != nil {
+		return fmt.Errorf("parse docker %s output: %w", args[0], err)
+	}
+	return nil
+}
+
 // findNetwork는 루프백 포트를 연결할 수 있는 네트워크인지 확인하고 ID를 반환한다.
 func (c *Client) findNetwork(ctx context.Context, name string) (string, error) {
-	output, err := c.command(ctx, "network", "inspect",
-		"--format", `{"id":{{json .Id}},"driver":{{json .Driver}},"internal":{{json .Internal}}}`, name)
-	if err != nil {
-		return "", err
-	}
 	var network struct {
 		ID       string `json:"id"`
 		Driver   string `json:"driver"`
 		Internal bool   `json:"internal"`
 	}
-	if err := json.Unmarshal([]byte(output), &network); err != nil {
-		return "", fmt.Errorf("parse network: %w", err)
+	if err := c.query(ctx, &network, "network", "inspect",
+		"--format", `{"id":{{json .Id}},"driver":{{json .Driver}},"internal":{{json .Internal}}}`, name); err != nil {
+		return "", err
 	}
 	switch {
 	case network.ID == "":
@@ -184,7 +226,6 @@ func (c *Client) findNetwork(ctx context.Context, name string) (string, error) {
 // 원격 데몬이면 앱은 다른 장비에서 실행되고 HTTP 요청은 이 장비로 가기 때문이다.
 // 환경 변수와 컨텍스트의 우선순위는 docker 명령에 맡기고, 확인한 주소를 이후 명령에 고정한다.
 func (c *Client) checkEndpoint(ctx context.Context) error {
-	c.host = ""
 	host, err := c.command(ctx, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
 	if err != nil {
 		return fmt.Errorf("find docker endpoint: %w", err)
@@ -212,10 +253,6 @@ func localEndpoint(host string) bool {
 
 // Create는 컨테이너 포트를 호스트의 루프백 임시 포트에 연결해 컨테이너를 만든다.
 func (c *Client) Create(ctx context.Context, spec measure.Spec) (string, error) {
-	if spec.EnvFile != "" {
-		// 컨테이너에 환경 변수가 남아 있으므로 이후 명령의 오류도 숨긴다.
-		c.hideStderr = true
-	}
 	args := []string{"create",
 		"--pull", "never",
 		"--name", spec.Run.Name,

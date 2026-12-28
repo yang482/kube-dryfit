@@ -81,26 +81,3 @@ func checkLimits(t *testing.T, name string, parse func(string) (measure.Limit, e
 		})
 	}
 }
-
-func TestFormatLimits(t *testing.T) {
-	limit := func(value int64) measure.Limit { return measure.Limit{Specified: true, Value: value} }
-	tests := []struct {
-		name, got, want string
-	}{
-		{name: "cpu not specified", got: formatCPU(measure.Limit{}), want: "not specified"},
-		{name: "cpu none", got: formatCPU(limit(0)), want: "none"},
-		{name: "cpu", got: formatCPU(limit(1500)), want: "1500m"},
-		{name: "memory not specified", got: formatMemory(measure.Limit{}), want: "not specified"},
-		{name: "memory none", got: formatMemory(limit(0)), want: "none"},
-		{name: "mebibytes", got: formatMemory(limit(768 << 20)), want: "768Mi"},
-		{name: "gibibytes", got: formatMemory(limit(2 << 30)), want: "2Gi"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.got != tt.want {
-				t.Errorf("got %q, want %q", tt.got, tt.want)
-			}
-		})
-	}
-}

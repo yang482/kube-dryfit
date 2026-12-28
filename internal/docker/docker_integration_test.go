@@ -19,7 +19,18 @@ import (
 const (
 	integrationTimeout        = 60 * time.Second
 	integrationCleanupTimeout = 10 * time.Second
+	// 기반 이미지를 내려받는 시간도 포함한다.
+	integrationBuildTimeout = 5 * time.Minute
 )
+
+// docker는 테스트 준비와 정리에 쓰는 명령을 기한 안에 실행한다.
+func docker(timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.WaitDelay = time.Second
+	return cmd.CombinedOutput()
+}
 
 // cleanupContext는 테스트의 취소와 무관하게 정리할 수 있는 기한을 둔다.
 func cleanupContext() (context.Context, context.CancelFunc) {
@@ -41,11 +52,11 @@ func buildSample(t *testing.T, env string) string {
 	if err := os.WriteFile(path, []byte(string(dockerfile)+"\nENV "+env+"\n"), 0o600); err != nil {
 		t.Fatalf("write Dockerfile: %v", err)
 	}
-	if output, err := exec.Command("docker", "build", "--tag", image, "--file", path, source).CombinedOutput(); err != nil {
+	if output, err := docker(integrationBuildTimeout, "build", "--tag", image, "--file", path, source); err != nil {
 		t.Fatalf("build sample image: %v\n%s", err, output)
 	}
 	t.Cleanup(func() {
-		if output, err := exec.Command("docker", "image", "rm", image).CombinedOutput(); err != nil {
+		if output, err := docker(integrationCleanupTimeout, "image", "rm", image); err != nil {
 			t.Errorf("remove sample image: %v\n%s", err, output)
 		}
 	})
@@ -147,7 +158,7 @@ func TestIntegrationEndpointSelection(t *testing.T) {
 	)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	for name, host := range map[string]string{"test-local": local, "test-remote": remote} {
-		if output, err := exec.Command("docker", "context", "create", name, "--docker", "host="+host).CombinedOutput(); err != nil {
+		if output, err := docker(integrationCleanupTimeout, "context", "create", name, "--docker", "host="+host); err != nil {
 			t.Fatalf("create context: %v\n%s", err, output)
 		}
 	}
@@ -184,7 +195,7 @@ func TestIntegrationEndpointMatchesConnection(t *testing.T) {
 		fromHost    = "unix:///nonexistent/from-host.sock"
 	)
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
-	if output, err := exec.Command("docker", "context", "create", "test", "--docker", "host="+fromContext).CombinedOutput(); err != nil {
+	if output, err := docker(integrationCleanupTimeout, "context", "create", "test", "--docker", "host="+fromContext); err != nil {
 		t.Fatalf("create context: %v\n%s", err, output)
 	}
 	t.Setenv("DOCKER_CONTEXT", "test")
@@ -295,11 +306,11 @@ func TestIntegrationNetwork(t *testing.T) {
 	image := buildSample(t, "SAMPLE_MODE=ready")
 	create := func(args ...string) string {
 		name := fmt.Sprintf("kube-dryfit-test-%d", time.Now().UnixNano())
-		if output, err := exec.Command("docker", append([]string{"network", "create"}, append(args, name)...)...).CombinedOutput(); err != nil {
+		if output, err := docker(integrationCleanupTimeout, append([]string{"network", "create"}, append(args, name)...)...); err != nil {
 			t.Fatalf("create network: %v\n%s", err, output)
 		}
 		t.Cleanup(func() {
-			if output, err := exec.Command("docker", "network", "rm", name).CombinedOutput(); err != nil {
+			if output, err := docker(integrationCleanupTimeout, "network", "rm", name); err != nil {
 				t.Errorf("remove network: %v\n%s", err, output)
 			}
 		})
@@ -416,13 +427,13 @@ func TestIntegrationRepeatKeepsImage(t *testing.T) {
 	// 태그를 옮기면 원래 이미지가 지워질 수 있으므로 다른 태그를 하나 더 둔다.
 	keep := image + "-keep"
 	tag := func(source, target string) {
-		if output, err := exec.Command("docker", "tag", source, target).CombinedOutput(); err != nil {
+		if output, err := docker(integrationCleanupTimeout, "tag", source, target); err != nil {
 			t.Errorf("tag image: %v\n%s", err, output)
 		}
 	}
 	tag(image, keep)
 	t.Cleanup(func() {
-		if output, err := exec.Command("docker", "image", "rm", keep).CombinedOutput(); err != nil {
+		if output, err := docker(integrationCleanupTimeout, "image", "rm", keep); err != nil {
 			t.Errorf("remove image tag: %v\n%s", err, output)
 		}
 	})
@@ -485,7 +496,7 @@ func TestIntegrationNameConflictKeepsOtherContainer(t *testing.T) {
 	})
 
 	_, err = client.Create(ctx, measure.Spec{Run: run, Image: image, Port: 8080})
-	if err == nil || errors.Is(err, measure.ErrCreateUncertain) || !strings.Contains(err.Error(), run.Name) {
+	if err == nil || errors.Is(err, measure.ErrCreateUncertain) || !strings.Contains(err.Error(), "already in use") {
 		t.Errorf("Create() error = %v, want a name conflict", err)
 	}
 	if err := client.Remove(ctx, run, false); err != nil {

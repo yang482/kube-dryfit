@@ -20,14 +20,17 @@ const (
 	preserveTimeout = 20 * time.Second
 )
 
+// LabelRunID는 컨테이너에 회차 ID를 남기는 라벨이다.
+const LabelRunID = "io.kube-dryfit.run-id"
+
 // ErrCreateUncertain은 컨테이너가 만들어졌는지 확인하지 못한 채 생성 요청이 끊겼음을 뜻한다.
 var ErrCreateUncertain = errors.New("container creation result is uncertain")
 
 // Runtime은 한 회차를 측정하는 데 필요한 컨테이너 동작이다.
 type Runtime interface {
-	// Check는 런타임에 접근할 수 있는지 확인하고 로컬 이미지와 네트워크의 ID를 반환한다.
-	// network가 비어 있으면 기본 네트워크를 쓴다.
-	Check(ctx context.Context, image, network string) (Target, error)
+	// Check는 런타임에 접근할 수 있는지 확인하고 측정 대상과 환경을 조회한다.
+	// 다른 동작보다 먼저 한 번 호출한다.
+	Check(ctx context.Context, cfg Config) (Target, error)
 	// Create는 컨테이너 ID를 반환한다. 생성 여부를 알 수 없으면 ErrCreateUncertain을 감싼다.
 	Create(ctx context.Context, spec Spec) (string, error)
 	Start(ctx context.Context, id string) error
@@ -46,11 +49,19 @@ type Run struct {
 	Name string
 }
 
-// Target은 이름 대신 쓸 이미지와 네트워크의 ID다.
+// Target은 이름 대신 쓸 이미지와 네트워크의 ID, 그리고 측정 환경이다.
 type Target struct {
 	ImageID string
+	// ImagePlatform과 HostPlatform은 linux/amd64 같은 운영체제와 아키텍처다.
+	ImagePlatform string
 	// NetworkID가 비어 있으면 기본 네트워크를 쓴다.
 	NetworkID string
+
+	// Runtime은 런타임의 이름과 버전이다. 아래 값은 런타임이 실행되는 장비나 가상 머신의 것이다.
+	Runtime      string
+	HostPlatform string
+	HostCPUs     int
+	HostMemory   int64
 }
 
 // Spec은 컨테이너 생성 조건이다.
@@ -135,6 +146,7 @@ func (r StartupResult) usable() bool {
 // CleanupError는 컨테이너가 남아 있을 수 있음을 뜻한다.
 type CleanupError struct {
 	Container string
+	RunID     string
 	Err       error
 }
 
@@ -166,7 +178,7 @@ func Startup(ctx context.Context, runtime Runtime, cfg Config) (result StartupRe
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
 		if removeErr := runtime.Remove(cleanupCtx, run, uncertain); removeErr != nil {
-			err = errors.Join(err, &CleanupError{Container: run.Name, Err: removeErr})
+			err = errors.Join(err, &CleanupError{Container: run.Name, RunID: run.ID, Err: removeErr})
 		}
 	}()
 
@@ -195,7 +207,7 @@ func preserve(ctx context.Context, runtime Runtime, run Run) (string, error) {
 	defer cancel()
 	id, err := runtime.Preserve(preserveCtx, run)
 	if err != nil {
-		return "", &CleanupError{Container: run.Name, Err: err}
+		return "", &CleanupError{Container: run.Name, RunID: run.ID, Err: err}
 	}
 	return id, nil
 }

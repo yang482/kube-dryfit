@@ -1,4 +1,4 @@
-// Package cli는 명령과 옵션을 해석해 측정하고, 결과를 출력하고, 종료 코드를 정한다.
+// Package cli는 명령과 옵션을 해석하고, 측정과 추천, 출력을 차례로 실행해 종료 코드를 정한다.
 package cli
 
 import (
@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yang482/kube-dryfit/internal/measure"
+	"github.com/yang482/kube-dryfit/internal/output"
 	"github.com/yang482/kube-dryfit/internal/recommend"
 )
 
@@ -30,12 +31,13 @@ const (
 
 	usage = "usage: kube-dryfit measure --image IMAGE --port PORT --path PATH\n" +
 		"       [--cpu LIMIT|none] [--memory LIMIT|none] [--network NAME] [--env-file FILE]\n" +
-		"       [--runs N] [--max-wait DURATION] [--keep-failed]"
+		"       [--runs N] [--max-wait DURATION] [--keep-failed] [--lang en|ko]"
 )
 
 type options struct {
-	config measure.Config
-	runs   int
+	config   measure.Config
+	runs     int
+	language output.Language
 }
 
 // Run은 명령을 실행하고 종료 코드를 반환한다.
@@ -50,61 +52,48 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 		return exitUsage
 	}
 
-	fmt.Fprintln(stderr, "warning: starting the app can change data; use test databases and message queues only")
-	if opts.config.KeepFailed {
-		fmt.Fprintln(stderr, "warning: a container kept by --keep-failed can contain environment variables and logs")
-	}
-	fmt.Fprintf(stderr, "measuring %s (runs %d, max wait %s per run)\n", opts.config.Image, opts.runs, opts.config.MaxWait)
-
+	console := output.New(stdout, stderr, opts.language)
+	console.Start(opts.config, opts.runs)
 	report, err := measure.Repeat(ctx, runtime, opts.config, opts.runs, func(number int, result measure.StartupResult) {
-		fmt.Fprintf(stdout, "run %d/%d: %s\n", number, opts.runs, describe(result))
-		if result.ClockSuspect() {
-			fmt.Fprintf(stderr, "warning: run %d: container and host clocks may differ; not used in statistics\n", number)
-		}
-		if result.CPUUnconfirmed {
-			fmt.Fprintf(stderr, "warning: run %d: docker settings do not match the requested cpu limit; not used in statistics\n", number)
-		}
-		if result.MemoryUnconfirmed {
-			fmt.Fprintf(stderr, "warning: run %d: docker settings do not match the requested memory limit without swap; not used in statistics\n", number)
-		}
+		console.Run(number, opts.runs, result)
 	})
-	printSummary(stdout, report)
+	console.Summary(report)
+	if id := report.KeptID(); id != "" {
+		console.Kept(id)
+	}
+
+	// 측정을 마치지 못한 기록으로는 추천 여부를 판단하지 않는다.
+	switch code := measurementCode(ctx, report, err); code {
+	case exitOK:
+	case exitInterrupted:
+		console.Interrupted()
+		return code
+	default:
+		console.Error(err)
+		return code
+	}
 
 	probe, reasons := recommend.Startup(report)
-	code := exitCode(ctx, report, len(reasons) > 0, err)
-	// 도구 오류나 중단으로 측정을 마치지 못했으면 추천 여부를 판단하지 않는다.
-	if code == exitOK || code == exitNotReady {
-		printRecommendation(stdout, probe, reasons)
+	if len(reasons) > 0 {
+		console.Held(reasons)
+		return exitNotReady
 	}
-
-	if id := report.KeptID(); id != "" {
-		fmt.Fprintf(stderr, "kept stopped container %s\n  view logs: docker logs %s\n  remove:    docker rm -v %s\n", id, id, id)
-	}
-
-	switch {
-	case code == exitInterrupted:
-		fmt.Fprintln(stderr, "interrupted; no measurement container was left behind")
-	case err != nil:
-		fmt.Fprintf(stderr, "error: %v\n", err)
-	}
-	return code
+	console.Recommendation(report.Config, probe)
+	return exitOK
 }
 
-// exitCode는 정리 실패를 중단 신호와 앱 준비 실패보다 먼저 확인한다.
-func exitCode(ctx context.Context, report measure.Report, held bool, err error) int {
+// measurementCode는 측정을 끝까지 마쳤으면 exitOK를 반환한다. 앱이 준비되지 않은 것은 측정 결과로 본다.
+// 정리 실패를 중단 신호보다 먼저 확인한다.
+func measurementCode(ctx context.Context, report measure.Report, err error) int {
 	var cleanupErr *measure.CleanupError
 	switch {
 	case errors.As(err, &cleanupErr):
 		return exitError
-	case report.KeptID() != "":
+	case ctx.Err() != nil && report.KeptID() == "":
 		// 컨테이너를 남긴 뒤에 온 중단 신호로 정리가 끝났다고 알리지 않는다.
-		return exitNotReady
-	case ctx.Err() != nil:
 		return exitInterrupted
 	case err != nil:
 		return exitError
-	case held:
-		return exitNotReady
 	default:
 		return exitOK
 	}
@@ -122,7 +111,7 @@ func parseArgs(args []string) (options, error) {
 		return options{}, fmt.Errorf("unknown command %q", args[0])
 	}
 
-	var opts options
+	opts := options{language: output.English}
 	cfg := &opts.config
 	flags := flag.NewFlagSet("measure", flag.ContinueOnError)
 	flags.SetOutput(io.Discard) // 오류와 사용법은 호출한 쪽에서 한 번만 출력한다.
@@ -146,6 +135,10 @@ func parseArgs(args []string) (options, error) {
 		return checkEnvFile(value)
 	})
 	flags.IntVar(&opts.runs, "runs", defaultRuns, "")
+	flags.Func("lang", "", func(value string) (err error) {
+		opts.language, err = output.ParseLanguage(value)
+		return err
+	})
 	flags.BoolVar(&cfg.KeepFailed, "keep-failed", false, "")
 	flags.DurationVar(&cfg.MaxWait, "max-wait", defaultMaxWait, "")
 	if err := flags.Parse(args[1:]); err != nil {
@@ -213,51 +206,4 @@ func checkEnvFile(path string) error {
 	default:
 		return errors.New("file cannot be read")
 	}
-}
-
-func describe(result measure.StartupResult) string {
-	switch result.Outcome {
-	case measure.Ready:
-		return fmt.Sprintf("ready after %s (HTTP %d, host elapsed %s)",
-			seconds(result.ReadyAfter), result.LastStatus, seconds(result.HostElapsed))
-	case measure.Exited:
-		return fmt.Sprintf("app exited before becoming ready (exit code %d%s)", result.ExitCode, lastProbe(result))
-	default:
-		return fmt.Sprintf("app did not become ready within the maximum wait%s", lastProbe(result))
-	}
-}
-
-func lastProbe(result measure.StartupResult) string {
-	switch {
-	case result.LastError != nil:
-		return fmt.Sprintf(", last HTTP error: %v", result.LastError)
-	case result.LastStatus != 0:
-		return fmt.Sprintf(", last HTTP status: %d", result.LastStatus)
-	default:
-		return ""
-	}
-}
-
-func printSummary(w io.Writer, report measure.Report) {
-	if report.ImageID == "" {
-		return // 측정을 시작하지 못했다.
-	}
-	fmt.Fprintf(w, "image: %s (%s)\n", report.Image, report.ImageID)
-	fmt.Fprintf(w, "requested limits: cpu %s, memory %s\n", formatCPU(report.Limits.MilliCPU), formatMemory(report.Limits.MemoryBytes))
-	fmt.Fprintf(w, "runs: %d requested, %d completed, %d ready, %d failed\n",
-		report.Requested, len(report.Runs), report.Ready(), report.Failed())
-	stats, ok := report.Stats()
-	if excluded := report.Ready() - stats.Samples; excluded > 0 {
-		fmt.Fprintf(w, "excluded from statistics: %d ready runs with unreliable conditions\n", excluded)
-	}
-	if ok {
-		fmt.Fprintf(w, "startup time: min %s, median %s, max %s (samples: %d)\n",
-			seconds(stats.Min), seconds(stats.Median), seconds(stats.Max), stats.Samples)
-	} else {
-		fmt.Fprintln(w, "startup time: no usable samples")
-	}
-}
-
-func seconds(d time.Duration) string {
-	return fmt.Sprintf("%.2fs", d.Seconds())
 }

@@ -4,7 +4,7 @@
 
 배포 전에 앱을 직접 실행해 Kubernetes 설정값을 정할 근거를 만드는 오프라인 CLI를 개발하고 있습니다. 첫 목표는 단일 컨테이너 HTTP 앱의 준비 시간을 측정해 `startupProbe` 설정 후보와 계산 근거를 제시하는 것입니다.
 
-**현재 초기 개발 단계로 HTTP 준비 시간을 반복해서 재고 `startupProbe` 설정 후보를 계산하는 기능까지 구현되어 있습니다.** YAML 출력은 개발 예정입니다.
+**현재 초기 개발 단계로 HTTP 준비 시간을 반복해서 재고 `startupProbe` 설정을 YAML로 추천하는 첫 시제품이 구현되어 있습니다.** 여러 컨테이너가 동시에 시작할 때의 비교는 개발 예정입니다.
 
 ## 개발 환경에서 실행 확인
 
@@ -17,7 +17,7 @@ docker build -t sample-app:local testdata/sample-app
 go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /ready --cpu 500m --memory 64Mi
 ```
 
-회차마다 새 컨테이너로 준비 시간을 재고, 개별 결과와 최솟값, 중앙값, 최댓값을 출력합니다. 이어서 `startupProbe` 설정 후보와 계산 근거, 또는 추천을 보류한 이유를 보여줍니다. 추천을 받으려면 `--cpu`와 `--memory`를 지정하고 3회 이상 측정해야 합니다. 측정에 사용한 컨테이너는 자동으로 정리합니다.
+회차마다 새 컨테이너로 준비 시간을 재고, 개별 결과와 최솟값, 중앙값, 최댓값을 출력합니다. 이어서 계산 근거와 `startupProbe` YAML, 또는 추천을 보류한 이유를 보여줍니다. YAML은 Deployment의 `spec.template.spec.containers[]`에서 해당 컨테이너에 넣습니다. 추천을 받으려면 `--cpu`와 `--memory`를 지정하고 3회 이상 측정해야 합니다. 측정에 사용한 컨테이너는 자동으로 정리합니다.
 
 | 옵션 | 기본값 | 의미 |
 |---|---|---|
@@ -28,6 +28,7 @@ go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /re
 | `--runs` | `3` | 측정 횟수. 1~100 |
 | `--max-wait` | `120s` | 회차마다 앱이 준비되기를 기다릴 최대 시간 |
 | `--keep-failed` | 꺼짐 | 앱이 준비되지 않으면 측정을 멈추고 그 컨테이너를 중지된 상태로 남김. 환경 변수와 로그가 남을 수 있음 |
+| `--lang` | `en` | 결과와 안내의 언어. `en` 또는 `ko` |
 
 종료 코드는 [개발 규칙](docs/convention.md#출력과-종료-코드)을 따릅니다.
 
@@ -35,7 +36,7 @@ go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /re
 
 같은 앱이라도 CPU 제한, 장비, 동시에 시작하는 컨테이너 수에 따라 요청을 받기까지 걸리는 시간이 달라집니다. 다른 환경의 설정값을 그대로 쓰면 정상적으로 시작하던 앱이 재시작될 수 있으므로, 배포할 조건에서 직접 재는 것을 목표로 합니다.
 
-## 첫 시제품의 동작 계획
+## 첫 시제품의 동작
 
 1. 로컬에 준비된 이미지를 Docker CLI로 실행합니다. 측정 중 외부에서 이미지를 받지 않습니다.
 2. 지정한 CPU와 메모리 조건에서 컨테이너 시작부터 HTTP 준비 응답까지 여러 번 측정합니다.
