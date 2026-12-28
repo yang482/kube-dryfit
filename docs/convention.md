@@ -53,10 +53,11 @@ kube-dryfit/
 ├── docs/
 │   ├── convention.md
 │   └── design.md
-├── testdata/                     # 예정
+├── testdata/
 │   └── sample-app/               # 시작 지연과 실패를 재현하는 HTTP 앱
 │       ├── Dockerfile
-│       └── main.go
+│       ├── main.go
+│       └── main_test.go
 ├── .gitattributes
 ├── .gitignore
 ├── AGENTS.md
@@ -141,7 +142,7 @@ CI에서는 빌드한 실행 파일을 직접 호출해 종료 코드를 확인�
 ## 테스트와 의존성
 
 - 테스트는 대상 파일 옆에 `startup_test.go`처럼 둔다. 입력 파일이 필요하면 해당 패키지의 `testdata/`에 둔다.
-- 샘플 앱은 `testdata/sample-app/`에 둔다. Go는 `testdata`를 `./...` 대상에서 제외하므로 샘플 앱을 바꾸면 `go vet ./testdata/sample-app`을 따로 실행한다.
+- 샘플 앱은 `testdata/sample-app/`에 둔다. Go는 `testdata`를 `./...` 대상에서 제외하므로 샘플 앱을 바꾸면 `go vet ./testdata/sample-app`과 `go test ./testdata/sample-app`을 따로 실행한다.
 - 추천 규칙은 실제 측정값과 경계값을 이용한 테이블 기반 테스트로 확인한다. 예를 들어 10초, 30초, 30초는 편차로 추천을 보류하는 사례다.
 - `go test ./...`는 Docker 없이 실행할 수 있게 유지한다. 실제 Docker가 필요한 테스트는 `*_integration_test.go` 첫 줄에 `//go:build integration`을 쓰고 한 줄을 비운 뒤 패키지를 선언한다.
 - 통합 테스트를 추가하면 `go vet -tags=integration ./...`으로 태그가 붙은 파일도 정적 분석한다.

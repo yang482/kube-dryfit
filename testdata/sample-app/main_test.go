@@ -1,0 +1,162 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestLoadConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		want    config
+		wantErr bool
+	}{
+		{name: "defaults", want: config{mode: modeReady}},
+		{
+			name: "delayed exit",
+			env:  map[string]string{envStartDelay: "1500ms", envMode: modeExit},
+			want: config{startDelay: 1500 * time.Millisecond, mode: modeExit},
+		},
+		{name: "unready", env: map[string]string{envMode: modeUnready}, want: config{mode: modeUnready}},
+		{name: "delay without unit", env: map[string]string{envStartDelay: "3"}, wantErr: true},
+		{name: "negative delay", env: map[string]string{envStartDelay: "-1s"}, wantErr: true},
+		{name: "unknown mode", env: map[string]string{envMode: "unknown"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := loadConfig(func(key string) string { return tt.env[key] })
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("loadConfig() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.want {
+				t.Errorf("loadConfig() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReadyHandler(t *testing.T) {
+	tests := []struct {
+		mode string
+		want int
+	}{
+		{mode: modeReady, want: http.StatusOK},
+		{mode: modeUnready, want: http.StatusServiceUnavailable},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.mode, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/ready", nil)
+			newHandler(tt.mode).ServeHTTP(recorder, request)
+			if recorder.Code != tt.want {
+				t.Errorf("GET /ready status = %d, want %d", recorder.Code, tt.want)
+			}
+		})
+	}
+}
+
+// synctest의 가상 시계를 쓰므로 실제로 기다리지 않는다.
+func TestServeListensAfterDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = 3 * time.Second
+		errListen := errors.New("listen failed")
+		start := time.Now()
+		var listenedAfter time.Duration
+
+		err := serve(t.Context(), config{startDelay: delay, mode: modeReady}, func() (net.Listener, error) {
+			listenedAfter = time.Since(start)
+			return nil, errListen
+		})
+		if !errors.Is(err, errListen) {
+			t.Errorf("serve() error = %v, want %v", err, errListen)
+		}
+		if listenedAfter != delay {
+			t.Errorf("listened after %v, want %v", listenedAfter, delay)
+		}
+	})
+}
+
+func TestServeExitsAfterDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const delay = 3 * time.Second
+		start := time.Now()
+
+		err := serve(t.Context(), config{startDelay: delay, mode: modeExit}, unexpectedListen(t))
+		if !errors.Is(err, errStartupFailed) {
+			t.Errorf("serve() error = %v, want %v", err, errStartupFailed)
+		}
+		if elapsed := time.Since(start); elapsed != delay {
+			t.Errorf("exited after %v, want %v", elapsed, delay)
+		}
+	})
+}
+
+func TestServeStopsDuringDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		start := time.Now()
+
+		err := serve(ctx, config{startDelay: time.Hour, mode: modeReady}, unexpectedListen(t))
+		if err != nil {
+			t.Errorf("serve() error = %v, want nil", err)
+		}
+		if elapsed := time.Since(start); elapsed != timeout {
+			t.Errorf("stopped after %v, want %v", elapsed, timeout)
+		}
+	})
+}
+
+func TestServeRespondsAndShutsDown(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, config{mode: modeReady}, func() (net.Listener, error) {
+			return listener, nil
+		})
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	response, err := client.Get("http://" + listener.Addr().String() + "/ready")
+	if err != nil {
+		t.Fatalf("GET /ready: %v", err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Errorf("GET /ready status = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serve() error = %v, want nil", err)
+		}
+	case <-time.After(2 * shutdownTimeout):
+		t.Fatal("serve() did not stop after cancellation")
+	}
+}
+
+func unexpectedListen(t *testing.T) func() (net.Listener, error) {
+	return func() (net.Listener, error) {
+		t.Error("listen called unexpectedly")
+		return nil, errors.New("unexpected listen")
+	}
+}
