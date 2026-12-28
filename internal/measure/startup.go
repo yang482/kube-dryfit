@@ -16,6 +16,8 @@ const (
 	requestTimeout = time.Second
 	retryInterval  = 200 * time.Millisecond
 	cleanupTimeout = 10 * time.Second
+	// preserveTimeout에는 앱이 종료 신호를 처리할 시간도 포함한다.
+	preserveTimeout = 20 * time.Second
 )
 
 // ErrCreateUncertain은 컨테이너가 만들어졌는지 확인하지 못한 채 생성 요청이 끊겼음을 뜻한다.
@@ -34,6 +36,8 @@ type Runtime interface {
 	Wait(ctx context.Context, id string) (int, error)
 	// Remove는 이 회차가 만든 컨테이너만 지운다. uncertain이면 뒤늦게 생기는지 기한까지 확인한다.
 	Remove(ctx context.Context, run Run, uncertain bool) error
+	// Preserve는 이 회차가 만든 컨테이너를 지우지 않고 중지된 상태로 남긴 뒤 ID를 반환한다.
+	Preserve(ctx context.Context, run Run) (string, error)
 }
 
 // Run은 한 회차가 만든 컨테이너를 구분하는 값이다.
@@ -79,6 +83,8 @@ type Config struct {
 	// Network와 EnvFile은 비어 있으면 쓰지 않는다.
 	Network string
 	EnvFile string
+	// KeepFailed는 앱이 준비되지 않은 회차의 컨테이너를 남긴다.
+	KeepFailed bool
 	// MaxWait는 시작 요청이 정상 반환한 뒤부터 센다.
 	MaxWait time.Duration
 }
@@ -110,6 +116,9 @@ type StartupResult struct {
 	// CPUUnconfirmed와 MemoryUnconfirmed는 런타임의 설정이 요청한 제한과 다름을 뜻한다.
 	CPUUnconfirmed    bool
 	MemoryUnconfirmed bool
+
+	// KeptID는 중지된 상태로 남긴 컨테이너의 ID다. 남기지 않았으면 비어 있다.
+	KeptID string
 }
 
 // ClockSuspect는 런타임과 호스트의 시계가 어긋난 것으로 보이는지 알려준다.
@@ -131,12 +140,23 @@ func (e *CleanupError) Error() string {
 func (e *CleanupError) Unwrap() error { return e.Err }
 
 // Startup은 새 컨테이너로 준비 시간을 한 번 재고 컨테이너를 정리한다.
+// cfg.KeepFailed이면 앱이 준비되지 않은 컨테이너는 중지한 뒤 남긴다.
 // 앱의 조기 종료와 시간 초과는 오류가 아니라 결과로 반환한다.
 // 정리에 실패하면 이미 얻은 결과도 오류와 함께 반환한다.
 func Startup(ctx context.Context, runtime Runtime, cfg Config) (result StartupResult, err error) {
 	run := newRun()
 	uncertain := false
 	defer func() {
+		notReady := result.Outcome == Exited || result.Outcome == TimedOut
+		if cfg.KeepFailed && notReady && err == nil && ctx.Err() == nil {
+			result.KeptID, err = preserve(ctx, runtime, run)
+			if ctx.Err() == nil {
+				return
+			}
+			// 남기는 도중에 중단되면 일반 정리로 바꾼다.
+			result.KeptID, err = "", nil
+		}
+
 		// 중단 신호를 받은 뒤에도 정리할 수 있도록 ctx와 분리한다.
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
@@ -163,6 +183,16 @@ func Startup(ctx context.Context, runtime Runtime, cfg Config) (result StartupRe
 		return StartupResult{}, fmt.Errorf("start container: %w", err)
 	}
 	return observe(ctx, runtime, id, cfg, requestedAt)
+}
+
+func preserve(ctx context.Context, runtime Runtime, run Run) (string, error) {
+	preserveCtx, cancel := context.WithTimeout(ctx, preserveTimeout)
+	defer cancel()
+	id, err := runtime.Preserve(preserveCtx, run)
+	if err != nil {
+		return "", &CleanupError{Container: run.Name, Err: err}
+	}
+	return id, nil
 }
 
 func newRun() Run {

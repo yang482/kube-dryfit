@@ -27,6 +27,7 @@ go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /re
 | `--env-file` | 없음 | 테스트용 환경 변수 파일. 내용은 출력하지 않음 |
 | `--runs` | `3` | 측정 횟수. 1~100 |
 | `--max-wait` | `120s` | 회차마다 앱이 준비되기를 기다릴 최대 시간 |
+| `--keep-failed` | 꺼짐 | 앱이 준비되지 않으면 측정을 멈추고 그 컨테이너를 중지된 상태로 남김. 환경 변수와 로그가 남을 수 있음 |
 
 종료 코드는 [개발 규칙](docs/convention.md#출력과-종료-코드)을 따릅니다.
 

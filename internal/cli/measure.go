@@ -29,7 +29,7 @@ const (
 
 	usage = "usage: kube-dryfit measure --image IMAGE --port PORT --path PATH\n" +
 		"       [--cpu LIMIT|none] [--memory LIMIT|none] [--network NAME] [--env-file FILE]\n" +
-		"       [--runs N] [--max-wait DURATION]"
+		"       [--runs N] [--max-wait DURATION] [--keep-failed]"
 )
 
 type options struct {
@@ -50,6 +50,9 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 	}
 
 	fmt.Fprintln(stderr, "warning: starting the app can change data; use test databases and message queues only")
+	if opts.config.KeepFailed {
+		fmt.Fprintln(stderr, "warning: a container kept by --keep-failed can contain environment variables and logs")
+	}
 	fmt.Fprintf(stderr, "measuring %s (runs %d, max wait %s per run)\n", opts.config.Image, opts.runs, opts.config.MaxWait)
 
 	report, err := measure.Repeat(ctx, runtime, opts.config, opts.runs, func(number int, result measure.StartupResult) {
@@ -65,6 +68,10 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 		}
 	})
 	printSummary(stdout, report)
+
+	if id := report.KeptID(); id != "" {
+		fmt.Fprintf(stderr, "kept stopped container %s\n  view logs: docker logs %s\n  remove:    docker rm -v %s\n", id, id, id)
+	}
 
 	code := exitCode(ctx, report, err)
 	switch {
@@ -83,6 +90,9 @@ func exitCode(ctx context.Context, report measure.Report, err error) int {
 	switch {
 	case errors.As(err, &cleanupErr):
 		return exitError
+	case report.KeptID() != "":
+		// 컨테이너를 남긴 뒤에 온 중단 신호로 정리가 끝났다고 알리지 않는다.
+		return exitNotReady
 	case ctx.Err() != nil:
 		return exitInterrupted
 	case err != nil:
@@ -130,6 +140,7 @@ func parseArgs(args []string) (options, error) {
 		return checkEnvFile(value)
 	})
 	flags.IntVar(&opts.runs, "runs", defaultRuns, "")
+	flags.BoolVar(&cfg.KeepFailed, "keep-failed", false, "")
 	flags.DurationVar(&cfg.MaxWait, "max-wait", defaultMaxWait, "")
 	if err := flags.Parse(args[1:]); err != nil {
 		return options{}, err

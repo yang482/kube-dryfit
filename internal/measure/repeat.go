@@ -25,6 +25,7 @@ type Stats struct {
 
 // Repeat은 같은 이미지로 runs회를 차례로 측정한다. 앱이 준비되지 않은 회차가 있어도 계속하고,
 // 런타임 오류나 정리 실패, 중단이 발생하면 그때까지의 기록과 오류를 반환한다.
+// 실패한 컨테이너를 남겼으면 오류 없이 멈춘다.
 // onRun은 회차의 결과를 얻을 때마다 1부터 센 회차 번호와 함께 호출된다.
 func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, onRun func(int, StartupResult)) (Report, error) {
 	report := Report{Image: cfg.Image, Limits: cfg.Limits, Requested: runs}
@@ -48,6 +49,9 @@ func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, onRun fu
 		if err != nil {
 			return report, fmt.Errorf("run %d: %w", number, err)
 		}
+		if result.KeptID != "" {
+			return report, nil
+		}
 	}
 	return report, nil
 }
@@ -66,6 +70,14 @@ func (r Report) Ready() int {
 // Failed는 앱이 준비되지 않은 회차 수를 센다. 실행하지 않은 회차는 포함하지 않는다.
 func (r Report) Failed() int {
 	return len(r.Runs) - r.Ready()
+}
+
+// KeptID는 남겨 둔 컨테이너의 ID다. 남기지 않았으면 비어 있다.
+func (r Report) KeptID() string {
+	if len(r.Runs) == 0 {
+		return ""
+	}
+	return r.Runs[len(r.Runs)-1].KeptID
 }
 
 // Stats는 준비된 회차의 ReadyAfter로 통계를 낸다. 시계 오차가 의심되는 회차는 제외한다.

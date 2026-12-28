@@ -474,6 +474,69 @@ func TestRemove(t *testing.T) {
 	}
 }
 
+func TestPreserve(t *testing.T) {
+	const timeout = 20 * time.Second
+	stopped := strings.Replace(ownedContainer, `"running":true`, `"running":false`, 1)
+	tests := []struct {
+		name        string
+		container   string
+		stopFails   int
+		wantStops   int
+		wantErr     string
+		wantElapsed time.Duration
+	}{
+		{name: "already exited", container: stopped},
+		{name: "running", container: ownedContainer, wantStops: 1, wantElapsed: removeInterval},
+		{name: "stop retried", container: ownedContainer, stopFails: 1, wantStops: 2, wantElapsed: 2 * removeInterval},
+		{name: "stop keeps failing", container: ownedContainer, stopFails: 1000, wantStops: -1, wantErr: "full-id", wantElapsed: timeout},
+		{name: "renamed", container: strings.Replace(ownedContainer, "/kube-dryfit-abc123", "/other", 1), wantErr: errRenamed.Error()},
+		{name: "missing", wantErr: "not found"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+				daemon := &fakeDaemon{container: tt.container}
+				stops := 0
+				client := &Client{run: func(ctx context.Context, args ...string) (string, error) {
+					if args[0] != "stop" {
+						return daemon.run(ctx, args...)
+					}
+					if want := []string{"stop", "-t", "10", "full-id"}; !slices.Equal(args, want) {
+						t.Errorf("docker arguments = %q, want %q", args, want)
+					}
+					stops++
+					if stops <= tt.stopFails {
+						return "", errors.New("stop failed")
+					}
+					daemon.container = stopped
+					return "", nil
+				}}
+
+				start := time.Now()
+				id, err := client.Preserve(ctx, testRun)
+				if tt.wantErr == "" && (err != nil || id != "full-id") {
+					t.Errorf("Preserve() = %q, %v, want full-id", id, err)
+				}
+				if tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)) {
+					t.Errorf("Preserve() error = %v, want %q", err, tt.wantErr)
+				}
+				if tt.wantStops >= 0 && stops != tt.wantStops {
+					t.Errorf("stops = %d, want %d", stops, tt.wantStops)
+				}
+				if len(daemon.removed) != 0 {
+					t.Errorf("removed = %q, want none", daemon.removed)
+				}
+				if elapsed := time.Since(start); elapsed != tt.wantElapsed {
+					t.Errorf("elapsed = %v, want %v", elapsed, tt.wantElapsed)
+				}
+			})
+		})
+	}
+}
+
 // 생성 요청의 응답을 받지 못한 뒤 컨테이너가 뒤늦게 나타나도 지워야 한다.
 func TestStartupRemovesContainerCreatedLate(t *testing.T) {
 	const appearsAfter = 2 * time.Second

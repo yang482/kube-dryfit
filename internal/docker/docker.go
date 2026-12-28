@@ -28,6 +28,9 @@ const (
 	commandWaitDelay = time.Second
 	removeInterval   = 250 * time.Millisecond
 
+	// stopGraceSeconds는 앱이 종료 신호를 처리하도록 기다리는 시간이다.
+	stopGraceSeconds = "10"
+
 	// 전체 조회 결과에는 환경 변수 값이 있으므로 필요한 필드만 받는다.
 	inspectFormat = `{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Config.Labels}},` +
 		`"state":{"running":{{json .State.Running}},"exitCode":{{json .State.ExitCode}},"startedAt":{{json .State.StartedAt}}},` +
@@ -381,31 +384,67 @@ func (c *Client) Remove(ctx context.Context, run measure.Run, uncertain bool) er
 }
 
 func (c *Client) removeOwned(ctx context.Context, run measure.Run) (bool, error) {
+	found, ok, err := c.findOwned(ctx, run)
+	if err != nil || !ok {
+		return false, err
+	}
+	if _, err := c.command(ctx, "rm", "-f", "-v", found.ID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Preserve는 이름과 두 라벨이 모두 일치하는 컨테이너를 중지하고, 중지된 것을 확인한 뒤 ID를 반환한다.
+// 이미 종료됐으면 그대로 둔다. 실패하면 ctx의 기한까지 다시 시도하고 컨테이너를 지우지 않는다.
+func (c *Client) Preserve(ctx context.Context, run measure.Run) (string, error) {
+	for {
+		found, ok, err := c.findOwned(ctx, run)
+		switch {
+		case errors.Is(err, errRenamed):
+			return "", err
+		case err == nil && !ok:
+			return "", errors.New("container to keep was not found")
+		case err == nil && !found.State.Running:
+			return found.ID, nil
+		case err == nil:
+			if _, err = c.command(ctx, "stop", "-t", stopGraceSeconds, found.ID); err != nil {
+				err = fmt.Errorf("stop container %s: %w", found.ID, err)
+			} else {
+				err = fmt.Errorf("container %s is still running", found.ID)
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("container was not removed and may still be running: %w", err)
+		case <-time.After(removeInterval):
+		}
+	}
+}
+
+// findOwned는 이 회차의 컨테이너를 찾는다. 라벨만 일치하면 errRenamed를 반환한다.
+func (c *Client) findOwned(ctx context.Context, run measure.Run) (container, bool, error) {
 	output, err := c.command(ctx, "container", "ls", "--all", "--no-trunc", "--quiet",
 		"--filter", "label="+labelManaged+"=true",
 		"--filter", "label="+labelRunID+"="+run.ID,
 	)
 	if err != nil {
-		return false, err
+		return container{}, false, err
 	}
 
-	removed := false
 	for _, id := range strings.Fields(output) {
 		found, err := c.inspect(ctx, id)
 		if err != nil {
-			return removed, err
+			return container{}, false, err
 		}
 		// 라벨은 생성 후 바뀌지 않으므로 다르면 다른 회차의 컨테이너다.
 		if found.Labels[labelManaged] != "true" || found.Labels[labelRunID] != run.ID {
 			continue
 		}
 		if strings.TrimPrefix(found.Name, "/") != run.Name {
-			return removed, fmt.Errorf("%w: id %s", errRenamed, found.ID)
+			return container{}, false, fmt.Errorf("%w: id %s", errRenamed, found.ID)
 		}
-		if _, err := c.command(ctx, "rm", "-f", "-v", found.ID); err != nil {
-			return removed, err
-		}
-		removed = true
+		return found, true, nil
 	}
-	return removed, nil
+	return container{}, false, nil
 }

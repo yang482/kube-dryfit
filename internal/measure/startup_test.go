@@ -18,7 +18,9 @@ type fakeRuntime struct {
 	startErr   error
 	inspectErr error
 	removeErr  error
-	state      State
+	// preserve가 없으면 바로 성공한다.
+	preserve func(ctx context.Context) error
+	state    State
 	// inspectDelay 동안 ctx가 취소되면 조회 오류를 반환한다.
 	inspectDelay time.Duration
 	// wait가 없으면 측정이 끝날 때까지 실행 중인 앱으로 본다.
@@ -30,6 +32,7 @@ type fakeRuntime struct {
 	network       string
 	envFile       string
 	removed       []Run
+	preserved     []Run
 	uncertain     bool
 	removeCtxErr  error
 	removeHasTime bool
@@ -80,6 +83,16 @@ func (f *fakeRuntime) Remove(ctx context.Context, run Run, uncertain bool) error
 	f.removeCtxErr = ctx.Err()
 	_, f.removeHasTime = ctx.Deadline()
 	return f.removeErr
+}
+
+func (f *fakeRuntime) Preserve(ctx context.Context, run Run) (string, error) {
+	f.preserved = append(f.preserved, run)
+	if f.preserve != nil {
+		if err := f.preserve(ctx); err != nil {
+			return "", err
+		}
+	}
+	return "kept-id", nil
 }
 
 func (f *fakeRuntime) assertRemoved(t *testing.T) {
@@ -272,6 +285,72 @@ func TestStartupRuntimeErrors(t *testing.T) {
 			tt.runtime.assertRemoved(t)
 			if tt.runtime.uncertain != tt.wantUncertain {
 				t.Errorf("uncertain = %v, want %v", tt.runtime.uncertain, tt.wantUncertain)
+			}
+		})
+	}
+}
+
+func TestStartupKeepFailed(t *testing.T) {
+	errRuntime := errors.New("runtime failed")
+	unready := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
+	tests := []struct {
+		name          string
+		runtime       *fakeRuntime
+		handler       http.HandlerFunc
+		interrupt     bool
+		wantOutcome   Outcome
+		wantPreserved bool
+		wantKept      bool
+		wantRemoved   bool
+		wantCleanup   bool
+	}{
+		{name: "exited", runtime: &fakeRuntime{state: State{ExitCode: 1}}, wantOutcome: Exited, wantPreserved: true, wantKept: true},
+		{name: "timed out", runtime: &fakeRuntime{}, handler: unready, wantOutcome: TimedOut, wantPreserved: true, wantKept: true},
+		{name: "ready", runtime: &fakeRuntime{}, handler: func(http.ResponseWriter, *http.Request) {}, wantOutcome: Ready, wantRemoved: true},
+		{name: "runtime error", runtime: &fakeRuntime{startErr: errRuntime}, wantRemoved: true},
+		{
+			name:        "stop failed",
+			runtime:     &fakeRuntime{state: State{ExitCode: 1}, preserve: func(context.Context) error { return errRuntime }},
+			wantOutcome: Exited, wantPreserved: true, wantCleanup: true,
+		},
+		{
+			name: "interrupted while stopping", runtime: &fakeRuntime{state: State{ExitCode: 1}}, interrupt: true,
+			wantOutcome: Exited, wantPreserved: true, wantRemoved: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tt.handler != nil {
+				tt.runtime.state = startServer(t, tt.handler)
+			}
+			if tt.interrupt {
+				tt.runtime.preserve = func(ctx context.Context) error {
+					cancel()
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			}
+			cfg := testConfig(300 * time.Millisecond)
+			cfg.KeepFailed = true
+
+			result, err := Startup(ctx, tt.runtime, cfg)
+			if result.Outcome != tt.wantOutcome || (result.KeptID == "kept-id") != tt.wantKept {
+				t.Errorf("Startup() = %+v, want outcome %q, kept %v", result, tt.wantOutcome, tt.wantKept)
+			}
+			if got := len(tt.runtime.preserved) == 1; got != tt.wantPreserved {
+				t.Errorf("preserved runs = %v, want preserved %v", tt.runtime.preserved, tt.wantPreserved)
+			}
+			if tt.wantRemoved {
+				tt.runtime.assertRemoved(t)
+			} else if len(tt.runtime.removed) != 0 {
+				t.Errorf("removed runs = %v, want none", tt.runtime.removed)
+			}
+			var cleanupErr *CleanupError
+			if got := errors.As(err, &cleanupErr); got != tt.wantCleanup {
+				t.Errorf("Startup() error = %v, want cleanup error %v", err, tt.wantCleanup)
 			}
 		})
 	}

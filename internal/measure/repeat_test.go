@@ -92,6 +92,27 @@ func TestRepeatContinuesAfterAppFailure(t *testing.T) {
 	}
 }
 
+func TestRepeatStopsAfterKeepingFailure(t *testing.T) {
+	server := startServer(t, func(http.ResponseWriter, *http.Request) {})
+	runtime := &fakeRuntime{state: server}
+	cfg := testConfig(10 * time.Second)
+	cfg.KeepFailed = true
+
+	// 첫 회차는 준비되고 두 번째 회차는 종료된다.
+	report, err := Repeat(t.Context(), runtime, cfg, 5, func(int, StartupResult) {
+		runtime.state = State{ExitCode: 1}
+	})
+	if err != nil {
+		t.Fatalf("Repeat() error = %v", err)
+	}
+	if len(report.Runs) != 2 || report.Failed() != 1 || report.KeptID() != "kept-id" {
+		t.Errorf("Repeat() = %+v, want to stop after the second run", report)
+	}
+	if len(runtime.removed) != 1 || len(runtime.preserved) != 1 || runtime.preserved[0] != runtime.created {
+		t.Errorf("removed = %v, preserved = %v, want one each", runtime.removed, runtime.preserved)
+	}
+}
+
 func TestRepeatPassesEnvironment(t *testing.T) {
 	runtime := &fakeRuntime{}
 	cfg := testConfig(time.Second)

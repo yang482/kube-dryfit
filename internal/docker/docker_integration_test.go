@@ -307,6 +307,42 @@ func TestIntegrationNetwork(t *testing.T) {
 	}
 }
 
+func TestIntegrationKeepFailed(t *testing.T) {
+	tests := []struct {
+		name, env   string
+		wantOutcome measure.Outcome
+	}{
+		{name: "exited", env: "SAMPLE_MODE=exit", wantOutcome: measure.Exited},
+		{name: "timed out", env: "SAMPLE_MODE=unready", wantOutcome: measure.TimedOut},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			image := buildSample(t, tt.env)
+			runtime := &recorder{Client: New()}
+			t.Cleanup(func() {
+				if err := runtime.Remove(context.Background(), runtime.run, false); err != nil {
+					t.Errorf("remove kept container: %v", err)
+				}
+			})
+
+			report, err := measure.Repeat(t.Context(), runtime, measure.Config{
+				Image: image, Port: 8080, Path: "/ready", MaxWait: time.Second, KeepFailed: true,
+			}, 3, func(int, measure.StartupResult) {})
+			if err != nil {
+				t.Fatalf("Repeat() error = %v", err)
+			}
+			if len(report.Runs) != 1 || report.Runs[0].Outcome != tt.wantOutcome || report.KeptID() == "" {
+				t.Fatalf("Repeat() = %+v, want one kept %q run", report, tt.wantOutcome)
+			}
+			state, err := runtime.Inspect(t.Context(), report.KeptID(), 8080)
+			if err != nil || state.Running {
+				t.Errorf("Inspect() = %+v, %v, want a stopped container", state, err)
+			}
+		})
+	}
+}
+
 func TestIntegrationLimits(t *testing.T) {
 	image := buildSample(t, "SAMPLE_MODE=ready")
 	limit := func(value int64) measure.Limit { return measure.Limit{Specified: true, Value: value} }

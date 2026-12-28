@@ -37,6 +37,8 @@ func TestParseArgs(t *testing.T) {
 	}
 	environment := want
 	environment.config.Network, environment.config.EnvFile = "test", envFile
+	keepFailed := want
+	keepFailed.config.KeepFailed = true
 	oneRun := want
 	oneRun.runs = 1
 
@@ -60,6 +62,7 @@ func TestParseArgs(t *testing.T) {
 		{name: "missing env file", args: with("--env-file", envFile+".missing"), wantErr: true},
 		{name: "env file is a directory", args: with("--env-file", directory), wantErr: true},
 		{name: "empty env file name", args: with("--env-file", ""), wantErr: true},
+		{name: "keep failed", args: with("--keep-failed"), want: keepFailed},
 		{name: "one run", args: with("--runs", "1"), want: oneRun},
 		{name: "zero runs", args: with("--runs", "0"), wantErr: true},
 		{name: "negative runs", args: with("--runs", "-1"), wantErr: true},
@@ -121,6 +124,12 @@ func TestExitCode(t *testing.T) {
 		{name: "runtime error", runs: []measure.StartupResult{ready}, err: errors.New("connection failed"), want: exitError},
 		{name: "interrupted", runs: []measure.StartupResult{exited}, err: context.Canceled, interrupted: true, want: exitInterrupted},
 		{name: "cleanup failed after exit", runs: []measure.StartupResult{exited}, err: cleanupErr, want: exitError},
+		{
+			name:        "interrupted after keeping",
+			runs:        []measure.StartupResult{{Outcome: measure.Exited, KeptID: "kept-id"}},
+			interrupted: true,
+			want:        exitNotReady,
+		},
 		{
 			name:        "cleanup failed after interrupt",
 			err:         errors.Join(context.Canceled, cleanupErr),
@@ -197,6 +206,35 @@ func TestRunInterrupted(t *testing.T) {
 	}
 	if stdout.Len() != 0 {
 		t.Errorf("stdout = %q, want empty", stdout.String())
+	}
+}
+
+// exitedRuntime은 바로 종료되는 앱과 컨테이너 보존을 재현한다.
+type exitedRuntime struct{ measure.Runtime }
+
+func (exitedRuntime) Check(context.Context, string, string) (measure.Target, error) {
+	return measure.Target{ImageID: "sha256:abc"}, nil
+}
+func (exitedRuntime) Create(context.Context, measure.Spec) (string, error) { return "kept-id", nil }
+func (exitedRuntime) Start(context.Context, string) error                  { return nil }
+func (exitedRuntime) Inspect(context.Context, string, int) (measure.State, error) {
+	return measure.State{ExitCode: 1}, nil
+}
+func (exitedRuntime) Preserve(context.Context, measure.Run) (string, error) { return "kept-id", nil }
+
+func TestRunKeepsFailedContainer(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	args := []string{"measure", "--image", "api:local", "--port", "8080", "--path", "/ready", "--keep-failed"}
+	if got := Run(t.Context(), args, exitedRuntime{}, &stdout, &stderr); got != exitNotReady {
+		t.Errorf("Run() = %d, want %d", got, exitNotReady)
+	}
+	for _, want := range []string{"environment variables and logs", "docker logs kept-id", "docker rm -v kept-id"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr = %q, want %q", stderr.String(), want)
+		}
+	}
+	if !strings.Contains(stdout.String(), "3 requested, 1 completed") {
+		t.Errorf("stdout = %q, want to stop after the first run", stdout.String())
 	}
 }
 

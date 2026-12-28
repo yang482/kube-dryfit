@@ -27,6 +27,7 @@ Each run measures the time to readiness in a new container. The output shows ind
 | `--env-file` | None | Environment variable file for testing; its contents are never printed |
 | `--runs` | `3` | Number of runs, from 1 to 100 |
 | `--max-wait` | `120s` | Maximum time to wait for the app to become ready in each run |
+| `--keep-failed` | Off | Stop measuring at the first run where the app does not become ready and keep that container stopped; it can contain environment variables and logs |
 
 Exit codes follow the [development conventions](docs/convention.md#출력과-종료-코드) (in Korean).
 
