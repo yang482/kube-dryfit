@@ -1,0 +1,89 @@
+name: Release
+
+# 버전 태그를 올리면 실행 파일을 만들어 릴리스 초안에 올린다. 공개는 사람이 확인하고 직접 한다
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  draft:
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # 릴리스 초안을 만들 때 필요하다
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # 태그와 이전 커밋으로 버전과 변경 목록을 정한다
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check that the tag is on main
+        run: git merge-base --is-ancestor HEAD origin/main || { echo "$TAG is not on main"; exit 1; }
+      - name: Build archives and checksums
+        run: |
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          for arch in amd64 arm64; do
+            dir="$RUNNER_TEMP/$arch"
+            mkdir -p "$dir"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$dir/kube-dryfit" ./cmd/kube-dryfit
+            # 실행 파일에 태그와 다른 버전이 들어가면 배포하지 않는다
+            built=$(go version -m "$dir/kube-dryfit" | awk '$1 == "mod" { print $3 }')
+            [ "$built" = "$TAG" ] || { echo "$arch version is $built, want $TAG"; exit 1; }
+            cp LICENSE "$dir/LICENSE"
+            cp "$(go env GOROOT)/LICENSE" "$dir/LICENSE-GO" # 실행 파일에 포함되는 Go 표준 라이브러리의 라이선스
+            # 같은 커밋에서는 항상 같은 압축 파일이 나오도록 시각과 소유자를 고정한다
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" \
+              -C "$dir" -cf - kube-dryfit LICENSE LICENSE-GO | gzip -n > "$out/kube-dryfit_${TAG}_linux_$arch.tar.gz"
+          done
+          cd "$out"
+          sha256sum ./*.tar.gz | sed 's|\./||' > SHA256SUMS
+          cat SHA256SUMS
+          # 내려받는 사람과 같은 방법으로 풀어서 실행한다
+          mkdir "$RUNNER_TEMP/check"
+          sha256sum -c SHA256SUMS
+          tar -xzf "kube-dryfit_${TAG}_linux_amd64.tar.gz" -C "$RUNNER_TEMP/check"
+          [ "$("$RUNNER_TEMP/check/kube-dryfit" --version)" = "kube-dryfit $TAG linux/amd64" ]
+      - name: Write release notes
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$TAG^" 2> /dev/null || true)
+          {
+            if [ -n "$previous" ]; then
+              echo "## Changes since $previous"
+              echo
+              git log --reverse --no-merges --format='- %s (%h)' "$previous..$TAG"
+            else
+              echo "First release."
+            fi
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "release $TAG already exists; delete the draft before running again"
+            exit 1
+          fi
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/release/*

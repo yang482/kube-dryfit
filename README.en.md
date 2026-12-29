@@ -22,7 +22,7 @@ With the 30s derived from single starts, only 8 of 40 Pods became ready within 4
 
 ## Quick start
 
-Measuring requires the `docker` CLI and a local Docker daemon, and building requires Go 1.27.5, as specified in [go.mod](go.mod). Remote Docker daemons are not supported.
+Measuring requires the `docker` CLI and a local Docker daemon, and building requires Go 1.27.5, as specified in [go.mod](go.mod). You can also [download the binary](#1-download-the-binary-and-copy-it-over) instead of building it. Remote Docker daemons are not supported.
 
 You can try it with the sample app in this repository. Building its image pulls the `golang` image if you do not have it locally.
 
@@ -65,9 +65,31 @@ The recommendation waits twice as long as the slowest run, and never less than 3
 
 **Use only test databases and message queues.** Simply starting an app can change data.
 
-### 1. Build the binary and copy it over
+### 1. Download the binary and copy it over
 
-To measure on an air-gapped server, build the binary on a machine with internet access and copy it over. The command below targets Linux x86-64. For an ARM64 server, replace `amd64` with `arm64`.
+Download the Linux archive and `SHA256SUMS` from [Releases](https://github.com/yang482/kube-dryfit/releases). Set `VERSION` to a version listed there, and set `ARCH` to `arm64` for an ARM64 server.
+
+```sh
+VERSION=v0.1.0
+ARCH=amd64
+URL=https://github.com/yang482/kube-dryfit/releases/download/$VERSION
+curl -fLO "$URL/kube-dryfit_${VERSION}_linux_${ARCH}.tar.gz"
+curl -fLO "$URL/SHA256SUMS"
+```
+
+For an air-gapped server, download both files on a machine with internet access and copy them over. On the server, the commands below extract the archive and print the version only if the file's checksum and name are listed in `SHA256SUMS`. Use the same `VERSION` and `ARCH` as in the download. If the version is not printed, download both files again.
+
+```sh
+VERSION=v0.1.0
+ARCH=amd64
+FILE="kube-dryfit_${VERSION}_linux_${ARCH}.tar.gz"
+
+sha256sum "$FILE" | grep -Fx -f - SHA256SUMS &&
+  tar -xzf "$FILE" &&
+  ./kube-dryfit --version
+```
+
+To build it yourself, run the following from the repository root. For an ARM64 server, replace `amd64` with `arm64`.
 
 ```sh
 mkdir -p dist
@@ -78,7 +100,7 @@ For Windows PowerShell, see the commands in the [development conventions](docs/c
 
 The server needs the following. Go does not have to be installed.
 
-- The kube-dryfit binary built above
+- The kube-dryfit binary you downloaded or built above
 - The `docker` CLI and a local Docker daemon
 - Your app image, already loaded into Docker; you can transfer it with `docker save` and `docker load`
 
@@ -142,6 +164,8 @@ These environments were verified as of December 2026.
 | Ubuntu 24.04, Docker 28.0.4, x86-64 | Unit tests, Docker integration tests, and exit codes in CI on each code change |
 | Ubuntu 26.04 on WSL2, Docker 29.10.2, x86-64 | Measurements of a real app, with the recommendations applied to Pods on k3s v1.37.4 |
 | macOS, Docker Desktop (Docker 29.10.2), ARM64 | Unit and integration tests during development |
+
+The real app was a single Spring Boot app. A small Next.js test app was also measured on WSL2 and macOS, but not run in Pods.
 
 - **Running directly on Windows has not been verified yet.** Use WSL2 on Windows.
 - Production servers and other Docker versions have not been verified. Measure on a machine similar to your target node.

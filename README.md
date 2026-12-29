@@ -22,7 +22,7 @@ kube-dryfit은 배포하기 전에 앱을 직접 실행해 준비 시간을 재�
 
 ## 빠른 시작
 
-측정하려면 `docker` CLI와 로컬 Docker 데몬이 필요하고, 빌드하려면 [go.mod](go.mod)에 지정된 Go 1.27.5가 필요합니다. 원격 Docker 데몬은 지원하지 않습니다.
+측정하려면 `docker` CLI와 로컬 Docker 데몬이 필요하고, 빌드하려면 [go.mod](go.mod)에 지정된 Go 1.27.5가 필요합니다. 빌드하지 않고 [실행 파일을 받을](#1-실행-파일을-받아-옮기기) 수도 있습니다. 원격 Docker 데몬은 지원하지 않습니다.
 
 저장소의 샘플 앱으로 동작을 확인할 수 있습니다. 이미지를 만들 때 `golang` 이미지가 로컬에 없으면 내려받습니다.
 
@@ -65,9 +65,31 @@ startupProbe:
 
 **테스트용 DB와 메시지 큐만 사용하세요.** 앱을 시작하는 것만으로도 데이터가 바뀔 수 있습니다.
 
-### 1. 실행 파일을 만들어 옮기기
+### 1. 실행 파일을 받아 옮기기
 
-폐쇄망 서버에서 재려면 인터넷이 되는 PC에서 실행 파일을 만들어 옮깁니다. 아래는 Linux x86-64용입니다. ARM64 서버라면 `amd64`를 `arm64`로 바꾸세요.
+[Releases](https://github.com/yang482/kube-dryfit/releases)에서 Linux용 압축 파일과 `SHA256SUMS`를 받습니다. `VERSION`에는 Releases에 있는 버전을 적고, ARM64 서버라면 `ARCH`를 `arm64`로 바꾸세요.
+
+```sh
+VERSION=v0.1.0
+ARCH=amd64
+URL=https://github.com/yang482/kube-dryfit/releases/download/$VERSION
+curl -fLO "$URL/kube-dryfit_${VERSION}_linux_${ARCH}.tar.gz"
+curl -fLO "$URL/SHA256SUMS"
+```
+
+폐쇄망 서버라면 인터넷이 되는 PC에서 두 파일을 받아 옮기세요. 서버에서 아래 명령을 실행하면 받은 파일의 체크섬과 이름이 `SHA256SUMS`에 있을 때만 압축을 풀고 버전을 출력합니다. `VERSION`과 `ARCH`는 받을 때와 같게 적습니다. 버전이 출력되지 않으면 두 파일을 다시 받으세요.
+
+```sh
+VERSION=v0.1.0
+ARCH=amd64
+FILE="kube-dryfit_${VERSION}_linux_${ARCH}.tar.gz"
+
+sha256sum "$FILE" | grep -Fx -f - SHA256SUMS &&
+  tar -xzf "$FILE" &&
+  ./kube-dryfit --version
+```
+
+직접 빌드하려면 저장소 루트에서 다음을 실행합니다. ARM64 서버라면 `amd64`를 `arm64`로 바꾸세요.
 
 ```sh
 mkdir -p dist
@@ -78,7 +100,7 @@ Windows PowerShell에서 빌드하는 명령은 [개발 규칙](docs/convention.
 
 서버에는 다음이 필요합니다. Go는 설치하지 않아도 됩니다.
 
-- 위에서 만든 kube-dryfit 실행 파일
+- 위에서 받거나 빌드한 kube-dryfit 실행 파일
 - `docker` CLI와 로컬 Docker 데몬
 - Docker에 미리 넣어 둔 앱 이미지. `docker save`와 `docker load`로 옮길 수 있습니다
 
@@ -143,6 +165,8 @@ Windows PowerShell에서 빌드하는 명령은 [개발 규칙](docs/convention.
 | WSL2의 Ubuntu 26.04, Docker 29.10.2, x86-64 | 실제 앱 측정. 추천값을 k3s v1.37.4의 Pod에 넣어 확인 |
 | macOS, Docker Desktop(Docker 29.10.2), ARM64 | 개발하면서 단위 테스트와 통합 테스트 실행 |
 
+실제 앱은 Spring Boot 앱 하나로 확인했습니다. 작은 Next.js 시험용 앱도 WSL2와 macOS에서 측정했고, Pod에는 넣어 보지 않았습니다.
+
 - **Windows에서 직접 실행하는 것은 아직 확인하지 않았습니다.** Windows에서는 WSL2를 쓰세요.
 - 실제 운영 서버와 다른 Docker 버전에서는 확인하지 않았습니다. 배포할 노드와 비슷한 장비에서 재는 것이 좋습니다.
 - Linux 컨테이너 이미지와 HTTP GET 검사만 지원합니다. 이미지의 기본 실행 명령을 쓰며, `command`와 `args` 변경이나 설정 파일 연결은 지원하지 않습니다.
@@ -153,7 +177,7 @@ Windows PowerShell에서 빌드하는 명령은 [개발 규칙](docs/convention.
 ## 문서
 
 - [설계](docs/design.md) — 명령과 입력, 측정 절차, 추천 규칙과 보류 조건, 개발 단계
-- [개발 규칙](docs/convention.md) — 패키지 구조, 오류 처리, 테스트, Linux 빌드
+- [개발 규칙](docs/convention.md) — 패키지 구조, 오류 처리, 테스트, Linux 빌드, 버전과 배포
 - [AI 작업 지침](AGENTS.md) — 변경 범위, 제품 개발 원칙, 안전 수칙과 검증 절차
 - [기여 안내](CONTRIBUTING.md) — 이슈와 PR 절차, 한국어와 영어 모두 가능
 - [보안 정책](SECURITY.md) — 취약점을 비공개로 알리는 방법
