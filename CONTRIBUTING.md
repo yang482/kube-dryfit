@@ -2,7 +2,7 @@
 
 [English](#contributing)
 
-이슈, PR, 커밋 메시지는 **한국어와 영어 중 편한 언어**로 작성하세요. 현재 첫 시제품을 개발하는 단계이므로, 작업 전에 [설계](docs/design.md)의 범위와 개발 단계를 확인해 주세요.
+이슈, PR, 커밋 메시지는 **한국어와 영어 중 편한 언어**로 작성하세요. 아직 초기 버전이므로, 작업 전에 [설계](docs/design.md)의 범위와 개발 단계를 확인해 주세요.
 
 ## 이슈를 먼저 열어야 하는 변경
 
@@ -43,7 +43,7 @@
 
 # Contributing
 
-Write issues, pull requests, and commit messages in **Korean or English**, whichever you prefer. The project is still working toward its first prototype. The [design](docs/design.md) and [development conventions](docs/convention.md) are currently in Korean only; if anything is unclear, ask in an issue in English.
+Write issues, pull requests, and commit messages in **Korean or English**, whichever you prefer. The project is still at an early stage, so check the scope and development stages in the design before you start. The [design](docs/design.md) and [development conventions](docs/convention.md) are currently in Korean only; if anything is unclear, ask in an issue in English.
 
 ## Open an issue first for
 
