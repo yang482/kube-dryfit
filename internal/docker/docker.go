@@ -318,10 +318,19 @@ func createRejected(err error, name string) bool {
 func rejectionReason(stderr, name string) string {
 	stderr = strings.ToLower(stderr) // docker 버전에 따라 첫 글자의 대소문자가 다르다.
 	const daemon = "error response from daemon: "
+	// docker 명령은 생성 요청을 보내기 전에 환경 변수 파일을 읽는다. 문구는 docker 버전마다 다르다.
+	for _, prefix := range []string{
+		"--env-file: ",                  // 29
+		"invalid env file (",            // 27, 28
+		"poorly formatted environment:", // 26 이하
+		"env file ",                     // 26 이하, 잘못된 UTF-8
+		"open ",                         // 28 이하, 파일을 열 수 없음
+	} {
+		if strings.HasPrefix(strings.TrimPrefix(stderr, "docker: "), prefix) {
+			return "the env file could not be read or has an invalid format"
+		}
+	}
 	switch {
-	// docker 명령은 생성 요청을 보내기 전에 파일을 읽는다.
-	case strings.HasPrefix(stderr, "docker: --env-file: "), strings.HasPrefix(stderr, "invalid env file ("):
-		return "the env file could not be read or has an invalid format"
 	case strings.Contains(stderr, daemon+`conflict. the container name "/`+name+`" is already in use`):
 		return "the container name is already in use"
 	case strings.Contains(stderr, daemon+"no such image: "):
