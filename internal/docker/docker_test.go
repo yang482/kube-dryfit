@@ -386,8 +386,8 @@ func TestEndpointIsPinned(t *testing.T) {
 				report, err := measure.Repeat(t.Context(), client, measure.Config{
 					Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second,
 				}, 2, func(int, measure.StartupResult) {})
-				if len(report.Runs) != tt.wantRuns {
-					t.Errorf("completed runs = %d, want %d (error: %v)", len(report.Runs), tt.wantRuns, err)
+				if len(report.Single) != tt.wantRuns {
+					t.Errorf("completed runs = %d, want %d (error: %v)", len(report.Single), tt.wantRuns, err)
 				}
 				var cleanupErr *measure.CleanupError
 				if got := errors.As(err, &cleanupErr); got != tt.wantCleanup {

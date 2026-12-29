@@ -406,6 +406,8 @@ func TestClockSuspect(t *testing.T) {
 		{name: "equal", result: StartupResult{Outcome: Ready, ReadyAfter: time.Second, HostElapsed: time.Second}},
 		{name: "negative", result: StartupResult{Outcome: Ready, ReadyAfter: -1, HostElapsed: time.Second}, want: true},
 		{name: "longer than host", result: StartupResult{Outcome: Ready, ReadyAfter: time.Second + 1, HostElapsed: time.Second}, want: true},
+		// 런타임이 시작 시각을 알려주지 않으면 경과 시간이 비정상적으로 길어진다.
+		{name: "start time missing", result: StartupResult{Outcome: Ready, ReadyAfter: time.Since(time.Time{}), HostElapsed: time.Second}, want: true},
 		{name: "not ready", result: StartupResult{Outcome: TimedOut, ReadyAfter: -1}},
 	}
 

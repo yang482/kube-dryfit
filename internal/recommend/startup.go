@@ -29,6 +29,8 @@ type Reason string
 const (
 	AppExited          Reason = "app-exited"
 	AppTimedOut        Reason = "app-timed-out"
+	ExitedAfterReady   Reason = "exited-after-ready"
+	StartedApart       Reason = "started-apart"
 	Redirected         Reason = "redirected"
 	CPUNotSpecified    Reason = "cpu-not-specified"
 	MemoryNotSpecified Reason = "memory-not-specified"
@@ -41,10 +43,28 @@ const (
 // Reasons는 모든 보류 사유를 표시할 순서대로 반환한다.
 func Reasons() []Reason {
 	return []Reason{
-		AppExited, AppTimedOut, Redirected, CPUNotSpecified, MemoryNotSpecified,
+		AppExited, AppTimedOut, ExitedAfterReady, StartedApart, Redirected, CPUNotSpecified, MemoryNotSpecified,
 		TooFewReadyRuns, LargeSpread, LimitMismatch, ClockSuspect,
 	}
 }
+
+// Hold는 추천을 보류하는 사유와 그 사유가 나온 조건이다.
+type Hold struct {
+	Reason Reason
+	// Concurrency는 함께 시작한 컨테이너 수다. 단독이면 1이고, 측정값이 아니라 입력에서 나온 사유면 0이다.
+	Concurrency int
+	// Spread는 그 조건의 편차다. Reason이 LargeSpread일 때만 채운다.
+	Spread Spread
+}
+
+// Basis는 가장 느린 준비 시간이 나온 조건이다.
+type Basis string
+
+const (
+	SingleSlowest     Basis = "single"
+	ConcurrentSlowest Basis = "concurrent"
+	EquallySlow       Basis = "equal"
+)
 
 // StartupProbe는 startupProbe 설정 후보와 계산 근거다.
 type StartupProbe struct {
@@ -55,6 +75,11 @@ type StartupProbe struct {
 	// Wait는 Slowest의 Factor배와 MinWait 중 큰 값이다.
 	// Slowest는 가장 느린 준비 시간을 밀리초로 올림한 값이다. 표시한 숫자로 같은 결과를 계산할 수 있다.
 	Slowest time.Duration
+	// Basis는 Slowest가 나온 조건이다. 밀리초로 올림한 값이 같으면 EquallySlow다.
+	Basis Basis
+	// Concurrency는 함께 시작해 확인한 컨테이너 수다. 단독으로만 측정했으면 1이다.
+	Concurrency int
+
 	Factor  int
 	MinWait time.Duration
 	Wait    time.Duration
@@ -70,9 +95,9 @@ type Spread struct {
 	Fastest, Slowest time.Duration
 }
 
-// SpreadOf는 쓸 수 있는 표본이 없으면 빈 값을 반환한다.
-func SpreadOf(report measure.Report) Spread {
-	stats, _ := report.Stats()
+// spreadOf는 쓸 수 있는 표본이 없으면 빈 값을 반환한다.
+func spreadOf(rounds measure.Rounds) Spread {
+	stats, _ := rounds.Stats()
 	return Spread{Fastest: measure.CeilMillisecond(stats.Min), Slowest: measure.CeilMillisecond(stats.Max)}
 }
 
@@ -84,57 +109,114 @@ func (s Spread) large() bool {
 	return s.Difference() >= HeldDifference && s.Slowest >= s.Fastest*HeldRatio
 }
 
-// Startup은 startupProbe 후보를 계산한다. 보류 사유가 하나라도 있으면 사유만 반환한다.
-// 통계에서 제외한 회차까지 포함한 전체 기록으로 판단한다.
-func Startup(report measure.Report) (StartupProbe, []Reason) {
-	spread := SpreadOf(report)
-	if reasons := holdReasons(report, spread); len(reasons) > 0 {
-		return StartupProbe{}, reasons
+// Startup은 startupProbe 후보를 계산한다. 어느 조건이든 보류 사유가 하나라도 있으면 사유만 반환한다.
+// 통계에서 제외한 값까지 포함한 전체 기록으로 판단한다.
+func Startup(report measure.Report) (StartupProbe, []Hold) {
+	if holds := holdsOf(report); len(holds) > 0 {
+		return StartupProbe{}, holds
 	}
 
-	wait := max(spread.Slowest*safetyFactor, minWait)
+	slowest, basis, concurrency := spreadOf(report.Single).Slowest, SingleSlowest, 1
+	if report.Concurrency > 1 {
+		concurrency = report.Concurrency
+		switch together := spreadOf(report.Concurrent).Slowest; {
+		case together > slowest:
+			slowest, basis = together, ConcurrentSlowest
+		case together == slowest:
+			basis = EquallySlow
+		}
+	}
+
+	wait := max(slowest*safetyFactor, minWait)
 	return StartupProbe{
 		Period:           probePeriod,
 		Timeout:          probeTimeout,
 		FailureThreshold: int((wait + probePeriod - 1) / probePeriod),
-		Slowest:          spread.Slowest,
+		Slowest:          slowest,
+		Basis:            basis,
+		Concurrency:      concurrency,
 		Factor:           safetyFactor,
 		MinWait:          minWait,
 		Wait:             wait,
 	}, nil
 }
 
-func holdReasons(report measure.Report, spread Spread) []Reason {
-	found := map[Reason]bool{
+// holdsOf는 보류 사유를 Reasons의 순서로 반환한다. 같은 사유는 단독을 먼저 둔다.
+func holdsOf(report measure.Report) []Hold {
+	input := map[Reason]bool{
 		CPUNotSpecified:    !report.Config.Limits.MilliCPU.Specified,
 		MemoryNotSpecified: !report.Config.Limits.MemoryBytes.Specified,
-		TooFewReadyRuns:    report.Ready() < MinReadyRuns,
-		LargeSpread:        spread.large(),
 	}
-	for _, run := range report.Runs {
-		switch run.Outcome {
-		case measure.Exited:
-			found[AppExited] = true
-		case measure.TimedOut:
-			found[AppTimedOut] = true
-		case measure.Ready:
-			if run.LastStatus >= 300 {
-				found[Redirected] = true
-			}
-		}
-		if run.CPUUnconfirmed || run.MemoryUnconfirmed {
-			found[LimitMismatch] = true
-		}
-		if run.ClockSuspect() {
-			found[ClockSuspect] = true
-		}
+	single := reasonsIn(report.Single)
+	var concurrent map[Reason]bool
+	// 단독 측정에 문제가 있어 동시 측정을 시작하지 않았으면 원인인 단독의 사유만 알린다.
+	skipped := len(report.Concurrent) == 0 && len(single) > 0
+	if report.Concurrency > 1 && !skipped {
+		concurrent = reasonsIn(report.Concurrent)
 	}
 
-	var reasons []Reason
+	var holds []Hold
+	add := func(reason Reason, concurrency int, rounds measure.Rounds) {
+		hold := Hold{Reason: reason, Concurrency: concurrency}
+		if reason == LargeSpread {
+			hold.Spread = spreadOf(rounds)
+		}
+		holds = append(holds, hold)
+	}
 	for _, reason := range Reasons() {
-		if found[reason] {
-			reasons = append(reasons, reason)
+		if input[reason] {
+			add(reason, 0, nil)
+		}
+		if single[reason] {
+			add(reason, 1, report.Single)
+		}
+		if concurrent[reason] {
+			add(reason, report.Concurrency, report.Concurrent)
 		}
 	}
-	return reasons
+	return holds
+}
+
+// reasonsIn은 한 조건의 기록에서 나온 보류 사유를 모은다. 조건을 섞으면 동시 시작이 느린 것까지 편차로 보게 된다.
+func reasonsIn(rounds measure.Rounds) map[Reason]bool {
+	found := map[Reason]bool{}
+	if rounds.Ready() < MinReadyRuns {
+		found[TooFewReadyRuns] = true
+	}
+	if spreadOf(rounds).large() {
+		found[LargeSpread] = true
+	}
+	for _, round := range rounds {
+		if len(round.Results) > 1 && round.Ready() {
+			// 모두 준비됐는데도 겹쳤는지 알 수 없으면 시작 시각을 믿을 수 없는 것이다.
+			switch overlapped, known := round.Overlapped(); {
+			case !known:
+				found[ClockSuspect] = true
+			case !overlapped:
+				found[StartedApart] = true
+			}
+		}
+		for _, result := range round.Results {
+			switch result.Outcome {
+			case measure.Exited:
+				found[AppExited] = true
+			case measure.TimedOut:
+				found[AppTimedOut] = true
+			case measure.Ready:
+				if result.LastStatus >= 300 {
+					found[Redirected] = true
+				}
+			}
+			if result.ExitedAfterReady {
+				found[ExitedAfterReady] = true
+			}
+			if result.CPUUnconfirmed || result.MemoryUnconfirmed {
+				found[LimitMismatch] = true
+			}
+			if result.ClockSuspect() {
+				found[ClockSuspect] = true
+			}
+		}
+	}
+	return found
 }

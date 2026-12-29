@@ -91,6 +91,8 @@ var catalogs = map[Language]catalog{
 		reasons: map[recommend.Reason]string{
 			recommend.AppExited:          "the app exited before becoming ready; check the port, path, and dependent services",
 			recommend.AppTimedOut:        "the app did not become ready within the maximum wait; check the port, path, and dependent services",
+			recommend.ExitedAfterReady:   "the app became ready but was no longer running at the final check; check memory and the connection limits of dependent services",
+			recommend.StartedApart:       "a container became ready before the last one had started, so the starts did not overlap; check the load on the docker host and measure again",
 			recommend.Redirected:         "the path returned a redirect; check whether it leads elsewhere, such as a login page",
 			recommend.CPUNotSpecified:    "the cpu condition is unknown; set --cpu to a limit or none",
 			recommend.MemoryNotSpecified: "the memory condition is unknown; set --memory to a limit or none",
@@ -141,6 +143,8 @@ var catalogs = map[Language]catalog{
 		reasons: map[recommend.Reason]string{
 			recommend.AppExited:          "앱이 준비되기 전에 종료됐습니다. 포트, 경로, 의존 서비스를 점검하세요",
 			recommend.AppTimedOut:        "앱이 최대 대기 시간 안에 준비되지 않았습니다. 포트, 경로, 의존 서비스를 점검하세요",
+			recommend.ExitedAfterReady:   "앱이 준비됐지만 마지막 상태 확인 때는 종료돼 있었습니다. 메모리와 의존 서비스의 연결 수 제한을 확인하세요",
+			recommend.StartedApart:       "마지막 컨테이너가 시작하기 전에 먼저 준비된 컨테이너가 있어 시작이 겹치지 않았습니다. Docker 장비의 부하를 확인한 뒤 다시 측정하세요",
 			recommend.Redirected:         "경로가 리다이렉트를 반환했습니다. 로그인 등 다른 경로로 이동하는지 확인하세요",
 			recommend.CPUNotSpecified:    "CPU 조건을 알 수 없습니다. --cpu에 제한값이나 none을 지정하세요",
 			recommend.MemoryNotSpecified: "메모리 조건을 알 수 없습니다. --memory에 제한값이나 none을 지정하세요",

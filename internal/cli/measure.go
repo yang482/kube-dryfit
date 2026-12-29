@@ -96,9 +96,9 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 }
 
 func printRecommendation(console *output.Console, report measure.Report) int {
-	probe, reasons := recommend.Startup(report)
-	if len(reasons) > 0 {
-		console.Held(reasons, recommend.SpreadOf(report))
+	probe, holds := recommend.Startup(report)
+	if len(holds) > 0 {
+		console.Held(holds)
 		return exitNotReady
 	}
 	console.Recommendation(report.Config, probe)

@@ -14,6 +14,15 @@ func ready(after time.Duration) measure.StartupResult {
 	return measure.StartupResult{Outcome: measure.Ready, LastStatus: 200, ReadyAfter: after, HostElapsed: after}
 }
 
+// roundsOf는 컨테이너를 하나씩 시작한 회차들을 만든다.
+func roundsOf(results ...measure.StartupResult) measure.Rounds {
+	var rounds measure.Rounds
+	for _, result := range results {
+		rounds = append(rounds, measure.Round{Results: []measure.StartupResult{result}})
+	}
+	return rounds
+}
+
 // reportOf는 자원 조건을 모두 지정한 기록을 만든다.
 func reportOf(runs ...measure.StartupResult) measure.Report {
 	return measure.Report{
@@ -22,7 +31,7 @@ func reportOf(runs ...measure.StartupResult) measure.Report {
 			MemoryBytes: measure.Limit{Specified: true, Value: 768 << 20},
 		}},
 		Requested: len(runs),
-		Runs:      runs,
+		Single:    roundsOf(runs...),
 	}
 }
 
@@ -46,16 +55,16 @@ func TestStartupCandidate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// 가장 느린 회차의 순서와 관계없이 같은 결과를 낸다.
-			got, reasons := Startup(reportOf(ready(tt.slowest), ready(tt.slowest-second/10), ready(tt.slowest-second/10)))
-			if len(reasons) != 0 {
-				t.Fatalf("Startup() reasons = %v, want none", reasons)
+			got, holds := Startup(reportOf(ready(tt.slowest), ready(tt.slowest-second/10), ready(tt.slowest-second/10)))
+			if len(holds) != 0 {
+				t.Fatalf("Startup() holds = %v, want none", holds)
 			}
 			if tt.wantSlowest == 0 {
 				tt.wantSlowest = tt.slowest
 			}
 			want := StartupProbe{
 				Period: 5 * second, Timeout: second, FailureThreshold: tt.wantThreshold,
-				Slowest: tt.wantSlowest, Factor: 2, MinWait: 30 * second, Wait: tt.wantWait,
+				Slowest: tt.wantSlowest, Basis: SingleSlowest, Concurrency: 1, Factor: 2, MinWait: 30 * second, Wait: tt.wantWait,
 			}
 			if got != want {
 				t.Errorf("Startup() = %+v, want %+v", got, want)
@@ -122,19 +131,200 @@ func TestStartupHolds(t *testing.T) {
 		{name: "ratio below limit", report: seconds(5.001, 10.001, 10.001)},
 		{
 			name:   "several reasons in fixed order",
-			report: measure.Report{Runs: []measure.StartupResult{clock, timedOut, exited}},
+			report: measure.Report{Single: roundsOf(clock, timedOut, exited)},
 			want:   []Reason{AppExited, AppTimedOut, CPUNotSpecified, MemoryNotSpecified, TooFewReadyRuns, ClockSuspect},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			probe, reasons := Startup(tt.report)
+			probe, holds := Startup(tt.report)
+			var reasons []Reason
+			for _, hold := range holds {
+				reasons = append(reasons, hold.Reason)
+				input := hold.Reason == CPUNotSpecified || hold.Reason == MemoryNotSpecified
+				if (hold.Concurrency == 0) != input || (hold.Concurrency == 1) == input {
+					t.Errorf("hold = %+v, want the condition it came from", hold)
+				}
+			}
 			if !slices.Equal(reasons, tt.want) {
 				t.Errorf("Startup() reasons = %v, want %v", reasons, tt.want)
 			}
 			if held := probe == (StartupProbe{}); held != (len(tt.want) > 0) {
 				t.Errorf("Startup() = %+v, want a candidate only without reasons", probe)
+			}
+		})
+	}
+}
+
+var started = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// together는 동시에 시작해 values초 만에 준비된 회차를 만든다.
+func together(values ...float64) measure.Round {
+	var round measure.Round
+	for _, value := range values {
+		result := ready(time.Duration(value*1000) * time.Millisecond)
+		result.StartedAt = started
+		round.Results = append(round.Results, result)
+	}
+	return round
+}
+
+// with는 회차의 마지막 결과를 바꾼 사본을 만든다.
+func with(round measure.Round, change func(*measure.StartupResult)) measure.Round {
+	round.Results = slices.Clone(round.Results)
+	change(&round.Results[len(round.Results)-1])
+	return round
+}
+
+func concurrentReport(single []float64, rounds ...measure.Round) measure.Report {
+	var runs []measure.StartupResult
+	for _, value := range single {
+		runs = append(runs, ready(time.Duration(value*1000)*time.Millisecond))
+	}
+	report := reportOf(runs...)
+	report.Concurrency, report.Concurrent = 4, rounds
+	return report
+}
+
+func TestStartupUsesSlowerCondition(t *testing.T) {
+	round := together(19, 20, 20, 21)
+	justBelow := with(round, func(r *measure.StartupResult) { r.ReadyAfter -= 100 * time.Microsecond })
+	tests := []struct {
+		name          string
+		report        measure.Report
+		wantSlowest   time.Duration
+		wantBasis     Basis
+		wantThreshold int
+	}{
+		{
+			name:   "concurrent is slower",
+			report: concurrentReport([]float64{7, 7, 8}, round, together(19, 20, 20, 21.3), round), wantSlowest: 21300 * time.Millisecond,
+			wantBasis: ConcurrentSlowest, wantThreshold: 9,
+		},
+		{
+			name:   "single is slower",
+			report: concurrentReport([]float64{21, 21.3, 21}, together(16, 16, 16, 17), together(16, 16, 16, 17), together(16, 16, 16, 17)), wantSlowest: 21300 * time.Millisecond,
+			wantBasis: SingleSlowest, wantThreshold: 9,
+		},
+		{
+			name:   "equal",
+			report: concurrentReport([]float64{20, 21, 20}, round, round, round), wantSlowest: 21 * second,
+			wantBasis: EquallySlow, wantThreshold: 9,
+		},
+		{
+			// 화면에 같은 숫자로 보이면 같은 값으로 다룬다.
+			name:   "equal after rounding",
+			report: concurrentReport([]float64{20, 21, 20}, justBelow, justBelow, justBelow), wantSlowest: 21 * second,
+			wantBasis: EquallySlow, wantThreshold: 9,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, holds := Startup(tt.report)
+			if len(holds) != 0 {
+				t.Fatalf("Startup() holds = %+v, want none", holds)
+			}
+			if got.Slowest != tt.wantSlowest || got.Basis != tt.wantBasis || got.Concurrency != 4 || got.FailureThreshold != tt.wantThreshold {
+				t.Errorf("Startup() = %+v, want slowest %v (%s), threshold %d", got, tt.wantSlowest, tt.wantBasis, tt.wantThreshold)
+			}
+		})
+	}
+}
+
+func TestStartupHoldsPerCondition(t *testing.T) {
+	single := []float64{7, 7, 8}
+	good := together(19, 20, 20, 21)
+	bad := func(change func(*measure.StartupResult)) measure.Report {
+		return concurrentReport(single, good, good, good, with(good, change))
+	}
+	noLimits := concurrentReport(single, good, good, good)
+	noLimits.Config.Limits = measure.Limits{}
+
+	tests := []struct {
+		name   string
+		report measure.Report
+		want   []Hold
+	}{
+		{name: "three rounds", report: concurrentReport(single, good, good, good)},
+		// 준비된 컨테이너가 4개여도 회차는 한 번이다.
+		{name: "one round of four", report: concurrentReport(single, good), want: []Hold{{Reason: TooFewReadyRuns, Concurrency: 4}}},
+		{
+			name: "one round each", report: concurrentReport([]float64{7}, good),
+			want: []Hold{{Reason: TooFewReadyRuns, Concurrency: 1}, {Reason: TooFewReadyRuns, Concurrency: 4}},
+		},
+		{name: "concurrent rounds missing", report: concurrentReport(single), want: []Hold{{Reason: TooFewReadyRuns, Concurrency: 4}}},
+		{name: "concurrent skipped", report: concurrentReport(nil), want: []Hold{{Reason: TooFewReadyRuns, Concurrency: 1}}},
+		{
+			name: "one exited in the last round",
+			report: bad(func(r *measure.StartupResult) {
+				*r = measure.StartupResult{Outcome: measure.Exited, StartedAt: started}
+			}),
+			want: []Hold{{Reason: AppExited, Concurrency: 4}},
+		},
+		{
+			name: "one timed out in the last round",
+			report: bad(func(r *measure.StartupResult) {
+				*r = measure.StartupResult{Outcome: measure.TimedOut, StartedAt: started}
+			}),
+			want: []Hold{{Reason: AppTimedOut, Concurrency: 4}},
+		},
+		{
+			name: "one exited after ready", report: bad(func(r *measure.StartupResult) { r.ExitedAfterReady = true }),
+			want: []Hold{{Reason: ExitedAfterReady, Concurrency: 4}},
+		},
+		{
+			name: "one started after another was ready", report: bad(func(r *measure.StartupResult) { r.StartedAt = started.Add(19 * second) }),
+			want: []Hold{{Reason: StartedApart, Concurrency: 4}},
+		},
+		{name: "redirect", report: bad(func(r *measure.StartupResult) { r.LastStatus = 302 }), want: []Hold{{Reason: Redirected, Concurrency: 4}}},
+		{name: "limit mismatch", report: bad(func(r *measure.StartupResult) { r.CPUUnconfirmed = true }), want: []Hold{{Reason: LimitMismatch, Concurrency: 4}}},
+		{name: "clock suspect", report: bad(func(r *measure.StartupResult) { r.ReadyAfter = -1 }), want: []Hold{{Reason: ClockSuspect, Concurrency: 4}}},
+		{
+			name: "start time missing", report: bad(func(r *measure.StartupResult) { r.StartedAt = time.Time{} }),
+			want: []Hold{{Reason: ClockSuspect, Concurrency: 4}},
+		},
+		{
+			// 겹쳤다고 확인하지 못한 회차는 성공 횟수에도 넣지 않는다.
+			name:   "start time missing in one of three",
+			report: concurrentReport(single, good, good, with(good, func(r *measure.StartupResult) { r.StartedAt = time.Time{} })),
+			want:   []Hold{{Reason: TooFewReadyRuns, Concurrency: 4}, {Reason: ClockSuspect, Concurrency: 4}},
+		},
+		{
+			name: "no usable concurrent samples",
+			report: func() measure.Report {
+				round := together(20, 20, 20, 20)
+				for i := range round.Results {
+					round.Results[i].MemoryUnconfirmed = true
+				}
+				return concurrentReport(single, round, round, round)
+			}(),
+			want: []Hold{{Reason: LimitMismatch, Concurrency: 4}},
+		},
+		{
+			// 컨테이너 사이의 편차도 같은 조건의 편차로 본다. 단독과의 차이는 편차가 아니다.
+			name: "spread within a round", report: concurrentReport(single, good, good, together(10, 20, 20, 21)),
+			want: []Hold{{Reason: LargeSpread, Concurrency: 4, Spread: Spread{Fastest: 10 * second, Slowest: 21 * second}}},
+		},
+		{
+			name: "spread in both", report: concurrentReport([]float64{5, 10, 10}, good, good, together(10, 20, 20, 21)),
+			want: []Hold{
+				{Reason: LargeSpread, Concurrency: 1, Spread: Spread{Fastest: 5 * second, Slowest: 10 * second}},
+				{Reason: LargeSpread, Concurrency: 4, Spread: Spread{Fastest: 10 * second, Slowest: 21 * second}},
+			},
+		},
+		{name: "limits not specified once", report: noLimits, want: []Hold{{Reason: CPUNotSpecified}, {Reason: MemoryNotSpecified}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			probe, holds := Startup(tt.report)
+			if !slices.Equal(holds, tt.want) {
+				t.Errorf("Startup() holds = %+v, want %+v", holds, tt.want)
+			}
+			if held := probe == (StartupProbe{}); held != (len(tt.want) > 0) {
+				t.Errorf("Startup() = %+v, want a candidate only without holds", probe)
 			}
 		})
 	}

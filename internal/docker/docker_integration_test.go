@@ -226,7 +226,7 @@ func TestIntegrationEndpointIsPinned(t *testing.T) {
 			t.Setenv("DOCKER_HOST", "unix:///nonexistent/other.sock")
 		}
 	})
-	if err != nil || report.Ready() != 2 {
+	if err != nil || report.Single.Ready() != 2 {
 		t.Errorf("Repeat() = %+v, %v, want two ready runs", report, err)
 	}
 	runtime.assertRemoved(t)
@@ -327,7 +327,7 @@ func TestIntegrationNetwork(t *testing.T) {
 			"--format", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}", runtime.run.Name)
 	}
 	report, err := measure.Repeat(t.Context(), runtime, cfg, 1, func(int, measure.StartupResult) {})
-	if err != nil || report.Ready() != 1 {
+	if err != nil || report.Single.Ready() != 1 {
 		t.Errorf("Repeat() = %+v, %v, want one ready run", report, err)
 	}
 	if attached != bridge {
@@ -374,7 +374,7 @@ func TestIntegrationKeepFailed(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Repeat() error = %v", err)
 			}
-			if len(report.Runs) != 1 || report.Runs[0].Outcome != tt.wantOutcome || report.KeptID() == "" {
+			if len(report.Single) != 1 || report.Single[0].Results[0].Outcome != tt.wantOutcome || report.KeptID() == "" {
 				t.Fatalf("Repeat() = %+v, want one kept %q run", report, tt.wantOutcome)
 			}
 			state, err := runtime.Inspect(t.Context(), report.KeptID(), 8080)
@@ -450,10 +450,11 @@ func TestIntegrationRepeatKeepsImage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Repeat() error = %v", err)
 	}
-	if len(report.Runs) != 3 || report.Failed() != 0 {
+	if len(report.Single) != 3 || report.Single.Failed() != 0 {
 		t.Fatalf("Repeat() = %+v, want three ready runs", report)
 	}
-	for i, run := range report.Runs {
+	for i, round := range report.Single {
+		run := round.Results[0]
 		if run.HostElapsed < delay {
 			t.Errorf("run %d host elapsed = %v, want at least %v", i+1, run.HostElapsed, delay)
 		}

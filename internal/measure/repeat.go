@@ -12,11 +12,19 @@ type Report struct {
 	// Config는 요청한 조건이다. 이미지와 네트워크는 입력한 이름 그대로다.
 	Config Config
 	// Target은 확인한 대상과 환경이다. 측정을 시작하지 못했으면 비어 있다.
-	Target    Target
+	Target Target
+	// Requested는 조건마다 요청한 회차 수다.
 	Requested int
-	// Runs는 결과를 얻은 회차를 실행한 순서대로 담는다.
-	Runs []StartupResult
+	// Single은 컨테이너를 하나씩 시작한 회차다.
+	Single Rounds
+	// Concurrency는 함께 시작하도록 요청한 컨테이너 수다. 2보다 작으면 단독으로만 측정한 기록이다.
+	Concurrency int
+	// Concurrent는 Concurrency개를 함께 시작한 회차다.
+	Concurrent Rounds
 }
+
+// Rounds는 같은 조건으로 잰 회차를 실행한 순서대로 담는다. 결과를 얻지 못한 회차는 없다.
+type Rounds []Round
 
 // Stats는 준비 시간의 통계다.
 type Stats struct {
@@ -44,7 +52,7 @@ func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, onRun fu
 		}
 		result, err := Startup(ctx, runtime, cfg)
 		if result.Outcome != "" {
-			report.Runs = append(report.Runs, result)
+			report.Single = append(report.Single, Round{Results: []StartupResult{result}})
 			onRun(number, result)
 		}
 		if err != nil {
@@ -66,37 +74,47 @@ func CeilMillisecond(d time.Duration) time.Duration {
 	return rounded
 }
 
-// Ready는 앱이 준비된 회차 수를 센다.
-func (r Report) Ready() int {
+// KeptID는 남겨 둔 컨테이너의 ID다. 남기지 않았으면 비어 있다.
+func (r Report) KeptID() string {
+	for _, rounds := range []Rounds{r.Single, r.Concurrent} {
+		for _, round := range rounds {
+			for _, result := range round.Results {
+				if result.KeptID != "" {
+					return result.KeptID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// Ready는 성공한 회차 수를 센다. 컨테이너 수와 관계없이 회차 하나를 한 번으로 센다.
+// 여러 개를 함께 시작한 회차는 시작이 겹쳤다고 확인된 것만 센다.
+func (r Rounds) Ready() int {
 	count := 0
-	for _, run := range r.Runs {
-		if run.Outcome == Ready {
+	for _, round := range r {
+		overlapped, _ := round.Overlapped()
+		if round.Ready() && (len(round.Results) == 1 || overlapped) {
 			count++
 		}
 	}
 	return count
 }
 
-// Failed는 앱이 준비되지 않은 회차 수를 센다. 실행하지 않은 회차는 포함하지 않는다.
-func (r Report) Failed() int {
-	return len(r.Runs) - r.Ready()
+// Failed는 성공하지 못한 회차 수를 센다. 실행하지 않은 회차는 포함하지 않는다.
+func (r Rounds) Failed() int {
+	return len(r) - r.Ready()
 }
 
-// KeptID는 남겨 둔 컨테이너의 ID다. 남기지 않았으면 비어 있다.
-func (r Report) KeptID() string {
-	if len(r.Runs) == 0 {
-		return ""
-	}
-	return r.Runs[len(r.Runs)-1].KeptID
-}
-
-// Stats는 준비된 회차의 ReadyAfter로 통계를 낸다. 시계 오차가 의심되거나 자원 제한이 요청과 다른 회차는 제외한다.
-// 쓸 수 있는 표본이 없으면 false를 반환한다.
-func (r Report) Stats() (Stats, bool) {
+// Stats는 준비된 컨테이너들의 ReadyAfter로 통계를 낸다. 시계 오차가 의심되거나 자원 제한이 요청과 다른 값은 제외한다.
+// 일부 컨테이너만 준비된 회차의 값도 포함한다. 쓸 수 있는 표본이 없으면 false를 반환한다.
+func (r Rounds) Stats() (Stats, bool) {
 	var samples []time.Duration
-	for _, run := range r.Runs {
-		if run.usable() {
-			samples = append(samples, run.ReadyAfter)
+	for _, round := range r {
+		for _, result := range round.Results {
+			if result.usable() {
+				samples = append(samples, result.ReadyAfter)
+			}
 		}
 	}
 	if len(samples) == 0 {

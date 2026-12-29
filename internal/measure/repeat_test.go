@@ -13,7 +13,16 @@ func ready(after time.Duration) StartupResult {
 	return StartupResult{Outcome: Ready, LastStatus: http.StatusOK, ReadyAfter: after, HostElapsed: after}
 }
 
-func TestReportStats(t *testing.T) {
+// roundsOf는 컨테이너를 하나씩 시작한 회차들을 만든다.
+func roundsOf(results ...StartupResult) Rounds {
+	var rounds Rounds
+	for _, result := range results {
+		rounds = append(rounds, Round{Results: []StartupResult{result}})
+	}
+	return rounds
+}
+
+func TestRoundsStats(t *testing.T) {
 	const ms = time.Millisecond
 	timedOut := StartupResult{Outcome: TimedOut}
 	exited := StartupResult{Outcome: Exited, ExitCode: 1}
@@ -59,18 +68,64 @@ func TestReportStats(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			report := Report{Runs: slices.Clone(tt.runs)}
-			got, ok := report.Stats()
+			rounds := roundsOf(tt.runs...)
+			got, ok := rounds.Stats()
 			if got != tt.want || ok != (tt.want.Samples > 0) {
 				t.Errorf("Stats() = %+v, %v, want %+v", got, ok, tt.want)
 			}
-			if report.Failed() != tt.wantFailed || report.Ready() != len(tt.runs)-tt.wantFailed {
-				t.Errorf("ready = %d, failed = %d, want failed %d", report.Ready(), report.Failed(), tt.wantFailed)
+			if rounds.Failed() != tt.wantFailed || rounds.Ready() != len(tt.runs)-tt.wantFailed {
+				t.Errorf("ready = %d, failed = %d, want failed %d", rounds.Ready(), rounds.Failed(), tt.wantFailed)
 			}
-			if !slices.Equal(report.Runs, tt.runs) {
-				t.Errorf("Stats() reordered runs: %+v", report.Runs)
+			for i, round := range rounds {
+				if round.Results[0] != tt.runs[i] {
+					t.Errorf("Stats() changed run %d: %+v", i+1, round)
+				}
 			}
 		})
+	}
+}
+
+// 함께 시작한 회차는 컨테이너 수와 관계없이 한 번으로 세고, 통계에는 준비된 컨테이너를 모두 쓴다.
+func TestRoundsCountsRoundsNotContainers(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	readyIn := func(offset, after time.Duration) StartupResult {
+		result := ready(after)
+		result.StartedAt = start.Add(offset)
+		return result
+	}
+	exitedLater := readyIn(0, 4*time.Second)
+	exitedLater.ExitedAfterReady = true
+
+	rounds := Rounds{
+		{Results: []StartupResult{readyIn(0, 2*time.Second), readyIn(0, 3*time.Second)}},
+		{Results: []StartupResult{readyIn(0, 5*time.Second), {Outcome: TimedOut, StartedAt: start}}},
+		{Results: []StartupResult{exitedLater, readyIn(0, 6*time.Second)}},
+		// 시작 시각이 없어 겹쳤는지 알 수 없다.
+		{Results: []StartupResult{readyIn(0, 3*time.Second), ready(3 * time.Second)}},
+		// 두 번째가 시작하기 전에 첫 번째가 준비됐다.
+		{Results: []StartupResult{readyIn(0, time.Second), readyIn(2*time.Second, time.Second)}},
+	}
+	if rounds.Ready() != 1 || rounds.Failed() != 4 {
+		t.Errorf("ready = %d, failed = %d, want 1 and 4", rounds.Ready(), rounds.Failed())
+	}
+	stats, ok := rounds.Stats()
+	if want := (Stats{Samples: 9, Min: time.Second, Median: 3 * time.Second, Max: 6 * time.Second}); !ok || stats != want {
+		t.Errorf("Stats() = %+v, %v, want %+v", stats, ok, want)
+	}
+}
+
+func TestReportKeptID(t *testing.T) {
+	kept := StartupResult{Outcome: TimedOut, KeptID: "kept-id"}
+	for name, report := range map[string]Report{
+		"single":     {Single: roundsOf(ready(time.Second), kept)},
+		"concurrent": {Single: roundsOf(ready(time.Second)), Concurrent: Rounds{{Results: []StartupResult{ready(time.Second), kept, ready(time.Second)}}}},
+	} {
+		if got := report.KeptID(); got != "kept-id" {
+			t.Errorf("%s: KeptID() = %q, want kept-id", name, got)
+		}
+	}
+	if got := (Report{Single: roundsOf(ready(time.Second))}).KeptID(); got != "" {
+		t.Errorf("KeptID() = %q, want none", got)
 	}
 }
 
@@ -98,7 +153,7 @@ func TestRepeatContinuesAfterAppFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Repeat() error = %v", err)
 	}
-	if report.Requested != 3 || len(report.Runs) != 3 || report.Failed() != 1 || report.Runs[0].Outcome != Exited {
+	if report.Requested != 3 || len(report.Single) != 3 || report.Single.Failed() != 1 || report.Single[0].Results[0].Outcome != Exited {
 		t.Errorf("Repeat() = %+v, want the first of three runs to fail", report)
 	}
 	if want := []int{1, 2, 3}; !slices.Equal(numbers, want) {
@@ -129,7 +184,7 @@ func TestRepeatStopsAfterKeepingFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Repeat() error = %v", err)
 	}
-	if len(report.Runs) != 2 || report.Failed() != 1 || report.KeptID() != "kept-id" {
+	if len(report.Single) != 2 || report.Single.Failed() != 1 || report.KeptID() != "kept-id" {
 		t.Errorf("Repeat() = %+v, want to stop after the second run", report)
 	}
 	if len(runtime.removed) != 1 || len(runtime.preserved) != 1 || runtime.preserved[0] != runtime.created {
@@ -184,8 +239,8 @@ func TestRepeatStops(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) {
 				t.Errorf("Repeat() error = %v, want %v", err, tt.wantErr)
 			}
-			if len(report.Runs) != tt.wantRuns || len(tt.runtime.images) != tt.created {
-				t.Errorf("runs = %d, created = %d, want %d and %d", len(report.Runs), len(tt.runtime.images), tt.wantRuns, tt.created)
+			if len(report.Single) != tt.wantRuns || len(tt.runtime.images) != tt.created {
+				t.Errorf("runs = %d, created = %d, want %d and %d", len(report.Single), len(tt.runtime.images), tt.wantRuns, tt.created)
 			}
 		})
 	}

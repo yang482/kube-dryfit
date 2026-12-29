@@ -123,10 +123,10 @@ func (c *Console) Summary(report measure.Report) {
 	if report.Config.EnvFile != "" {
 		c.result(envFileLine)
 	}
-	c.result(runsLine, report.Requested, len(report.Runs), report.Ready(), report.Failed())
+	c.result(runsLine, report.Requested, len(report.Single), report.Single.Ready(), report.Single.Failed())
 
-	stats, ok := report.Stats()
-	if excluded := report.Ready() - stats.Samples; excluded > 0 {
+	stats, ok := report.Single.Stats()
+	if excluded := report.Single.Ready() - stats.Samples; excluded > 0 {
 		c.result(excludedLine, excluded)
 	}
 	if !ok {
@@ -150,19 +150,20 @@ func (c *Console) Recommendation(cfg measure.Config, probe recommend.StartupProb
 }
 
 // Held는 추천을 보류한 이유를 표시한다. 편차가 이유이면 판정에 쓴 값도 함께 표시한다.
-func (c *Console) Held(reasons []recommend.Reason, spread recommend.Spread) {
+func (c *Console) Held(holds []recommend.Hold) {
 	fmt.Fprintln(c.stdout)
 	c.result(held)
-	for _, reason := range reasons {
-		fmt.Fprintf(c.stdout, "  - %s\n", c.reason(reason, spread))
+	for _, hold := range holds {
+		fmt.Fprintf(c.stdout, "  - %s\n", c.reason(hold))
 	}
 }
 
-func (c *Console) reason(reason recommend.Reason, spread recommend.Spread) string {
-	text, ok := c.catalog.reasons[reason]
+func (c *Console) reason(hold recommend.Hold) string {
+	text, ok := c.catalog.reasons[hold.Reason]
 	if !ok {
-		return string(reason)
+		return string(hold.Reason)
 	}
+	spread := hold.Spread
 	return strings.NewReplacer(
 		"{minReadyRuns}", strconv.Itoa(recommend.MinReadyRuns),
 		"{fastest}", c.seconds(spread.Fastest),

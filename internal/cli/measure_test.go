@@ -368,6 +368,36 @@ func TestRunHoldsAfterKeepingLaterRun(t *testing.T) {
 	}
 }
 
+// 단독과 동시 모두 성공 횟수를 채웠어도, 동시 회차 하나가 실패하면 단독 기준 YAML도 내지 않는다.
+func TestPrintRecommendationHoldsOnConcurrentFailure(t *testing.T) {
+	started := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ready := measure.StartupResult{Outcome: measure.Ready, LastStatus: 200, StartedAt: started, ReadyAfter: time.Second, HostElapsed: time.Second}
+	timedOut := measure.StartupResult{Outcome: measure.TimedOut, LastStatus: 503, StartedAt: started}
+	single := measure.Round{Results: []measure.StartupResult{ready}}
+	four := measure.Round{Results: []measure.StartupResult{ready, ready, ready, ready}}
+	report := measure.Report{
+		Config: measure.Config{Limits: measure.Limits{
+			MilliCPU: measure.Limit{Specified: true}, MemoryBytes: measure.Limit{Specified: true},
+		}},
+		Single: measure.Rounds{single, single, single}, Concurrency: 4, Concurrent: measure.Rounds{four, four, four},
+	}
+
+	var stdout, stderr bytes.Buffer
+	if got := printRecommendation(output.New(&stdout, &stderr, output.English), report); got != exitOK || !strings.Contains(stdout.String(), "startupProbe:\n") {
+		t.Fatalf("printRecommendation() = %d, want a recommendation before the failure\n%s", got, stdout.String())
+	}
+
+	report.Concurrent = append(report.Concurrent, measure.Round{Results: []measure.StartupResult{ready, ready, timedOut, ready}})
+	stdout.Reset()
+	if got := printRecommendation(output.New(&stdout, &stderr, output.English), report); got != exitNotReady {
+		t.Errorf("printRecommendation() = %d, want %d", got, exitNotReady)
+	}
+	if got := stdout.String(); strings.Count(got, "  - ") != 1 || !strings.Contains(got, "within the maximum wait") ||
+		strings.Contains(got, "startupProbe:") || strings.Contains(got, "failureThreshold") {
+		t.Errorf("stdout = %q, want only the timeout reason without yaml", got)
+	}
+}
+
 // limitedWriter는 정해진 바이트까지만 쓰고 그 뒤에는 디스크가 가득 찬 것처럼 실패한다.
 type limitedWriter struct {
 	bytes.Buffer
@@ -437,7 +467,7 @@ func TestRunInterruptedBeforeStart(t *testing.T) {
 func TestMeasurementCodeAfterKeeping(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	kept := measure.Report{Runs: []measure.StartupResult{{Outcome: measure.Exited, KeptID: "kept-id"}}}
+	kept := measure.Report{Single: measure.Rounds{{Results: []measure.StartupResult{{Outcome: measure.Exited, KeptID: "kept-id"}}}}}
 	if got := measurementCode(ctx, kept, nil); got != exitOK {
 		t.Errorf("measurementCode() = %d, want %d", got, exitOK)
 	}

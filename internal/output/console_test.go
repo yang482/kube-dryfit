@@ -17,6 +17,15 @@ func ready(after time.Duration) measure.StartupResult {
 	return measure.StartupResult{Outcome: measure.Ready, LastStatus: 200, ReadyAfter: after, HostElapsed: after + 100*time.Millisecond}
 }
 
+// roundsOf는 컨테이너를 하나씩 시작한 회차들을 만든다.
+func roundsOf(results ...measure.StartupResult) measure.Rounds {
+	var rounds measure.Rounds
+	for _, result := range results {
+		rounds = append(rounds, measure.Round{Results: []measure.StartupResult{result}})
+	}
+	return rounds
+}
+
 func reportOf(runs ...measure.StartupResult) measure.Report {
 	return measure.Report{
 		Config: measure.Config{
@@ -31,7 +40,7 @@ func reportOf(runs ...measure.StartupResult) measure.Report {
 			Runtime: "Docker 29.0.0", HostPlatform: "linux/amd64", HostCPUs: 4, HostMemory: 8 << 30,
 		},
 		Requested: len(runs),
-		Runs:      runs,
+		Single:    roundsOf(runs...),
 	}
 }
 
@@ -139,9 +148,16 @@ func TestRecommendationBasisAtBoundary(t *testing.T) {
 
 func TestHeldOutput(t *testing.T) {
 	reasons := recommend.Reasons()
-	spread := recommend.SpreadOf(reportOf(ready(5*time.Second), ready(10*time.Second), ready(12500*time.Millisecond)))
-	english := render(t, English, func(c *Console) { c.Held(reasons, spread) })
-	korean := render(t, Korean, func(c *Console) { c.Held(reasons, spread) })
+	var holds []recommend.Hold
+	for _, reason := range reasons {
+		hold := recommend.Hold{Reason: reason, Concurrency: 1}
+		if reason == recommend.LargeSpread {
+			hold.Spread = recommend.Spread{Fastest: 5 * time.Second, Slowest: 12500 * time.Millisecond}
+		}
+		holds = append(holds, hold)
+	}
+	english := render(t, English, func(c *Console) { c.Held(holds) })
+	korean := render(t, Korean, func(c *Console) { c.Held(holds) })
 
 	number := regexp.MustCompile(`\d+`)
 	englishLines, koreanLines := strings.Split(english, "\n"), strings.Split(korean, "\n")
