@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  pull_request:
+    paths-ignore: &docs # 코드가 바뀌지 않는 변경에는 실행하지 않는다
+      - '**.md'
+  push:
+    branches: [main]
+    paths-ignore: *docs
+
+permissions:
+  contents: read
+
+# 같은 PR에 다시 푸시하면 이전 실행을 멈춘다. main은 커밋마다 결과를 남긴다
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # 태그는 나중에 다른 코드로 바뀔 수 있어 커밋 해시로 고정한다
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false # 외부 의존성이 없어 go.sum도 없다
+      - name: Format
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "gofmt needed:"
+            echo "$files"
+            exit 1
+          fi
+      # testdata는 ./...에 포함되지 않으므로 샘플 앱을 따로 지정한다
+      - name: Vet
+        run: |
+          go vet ./... ./testdata/sample-app
+          go vet -tags=integration ./...
+      - name: Test
+        run: go test ./... ./testdata/sample-app
+      # go run은 종료 코드를 바꾸므로 빌드한 실행 파일로 확인한다
+      - name: Build and check exit codes
+        run: |
+          bin="$RUNNER_TEMP/kube-dryfit"
+          go build -o "$bin" ./cmd/kube-dryfit
+          "$bin" --help
+          code=0
+          "$bin" measure --image sample --port 8080 --path //ready || code=$?
+          [ "$code" -eq 2 ] || { echo "exit code $code, want 2"; exit 1; }
+
+  docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Integration test
+        run: go test -race -count=1 -tags=integration ./...
+      - name: Build
+        run: |
+          go build -o "$RUNNER_TEMP/kube-dryfit" ./cmd/kube-dryfit
+          docker build -t sample-app:ci testdata/sample-app
+      - name: Check results and exit codes
+        run: |
+          cd "$RUNNER_TEMP"
+          echo 'SAMPLE_MODE=exit' > exit.env
+          echo 'SAMPLE_MODE=unready' > unready.env
+          args=(measure --image sample-app:ci --port 8080 --path /ready --cpu 500m --memory 64Mi)
+          expect() {
+            local want=$1 got=0
+            shift
+            "$@" || got=$?
+            [ "$got" -eq "$want" ] || { echo "exit code $got, want $want: $*" >&2; exit 1; }
+          }
+
+          expect 0 ./kube-dryfit "${args[@]}" > ready.txt
+          cat ready.txt
+          # 마지막에 출력한 YAML 조각만 꺼내 추천값을 확인한다
+          sed -n '/^startupProbe:/,$p' ready.txt > probe.yaml
+          printf '%s\n' 'startupProbe:' '  httpGet:' '    path: /ready' '    port: 8080' \
+            '  periodSeconds: 5' '  timeoutSeconds: 1' '  failureThreshold: 6' | diff - probe.yaml
+
+          expect 3 ./kube-dryfit "${args[@]}" --env-file exit.env > held.txt
+          cat held.txt
+          if grep -q '^startupProbe:' held.txt; then echo "held result contains YAML"; exit 1; fi
+
+          expect 1 ./kube-dryfit "${args[@]}" --runs 1 > /dev/full
+          expect 130 timeout --preserve-status -s INT 5 ./kube-dryfit "${args[@]}" --env-file unready.env
+      - name: Check that no container is left
+        if: always()
+        run: |
+          left=$(docker ps -a --filter label=io.kube-dryfit.managed=true --format '{{.Names}} {{.Status}}')
+          [ -z "$left" ] || { echo "$left"; exit 1; }
