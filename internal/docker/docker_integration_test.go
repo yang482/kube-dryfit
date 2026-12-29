@@ -506,3 +506,96 @@ func TestIntegrationNameConflictKeepsOtherContainer(t *testing.T) {
 		t.Errorf("other container was removed: %v", err)
 	}
 }
+
+// groupRecorder는 함께 시작한 컨테이너들의 회차 정보를 모은다.
+type groupRecorder struct {
+	*Client
+	runs    []measure.Run
+	started func()
+}
+
+func (r *groupRecorder) Create(ctx context.Context, spec measure.Spec) (string, error) {
+	r.runs = append(r.runs, spec.Run)
+	return r.Client.Create(ctx, spec)
+}
+
+func (r *groupRecorder) Start(ctx context.Context, id string) error {
+	err := r.Client.Start(ctx, id)
+	if err == nil && r.started != nil {
+		r.started()
+	}
+	return err
+}
+
+func TestIntegrationTogether(t *testing.T) {
+	const count = 4
+	tests := []struct {
+		name        string
+		env         string
+		keepFailed  bool
+		interrupt   bool
+		wantOutcome measure.Outcome
+		// 준비된 컨테이너가 없으면 시작이 겹쳤는지 알 수 없다.
+		wantOverlapped, wantKnown bool
+	}{
+		{name: "ready", env: "SAMPLE_START_DELAY=1s", wantOutcome: measure.Ready, wantOverlapped: true, wantKnown: true},
+		{name: "keep first failure", env: "SAMPLE_MODE=exit SAMPLE_START_DELAY=1s", keepFailed: true, wantOutcome: measure.Exited},
+		{name: "interrupted", env: "SAMPLE_MODE=unready", interrupt: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			image := buildSample(t, tt.env)
+			ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
+			defer cancel()
+			runtime := &groupRecorder{Client: New()}
+			if tt.interrupt {
+				runtime.started = cancel
+			}
+			t.Cleanup(func() {
+				ctx, cancel := cleanupContext()
+				defer cancel()
+				for _, run := range runtime.runs {
+					if err := runtime.Remove(ctx, run, false); err != nil {
+						t.Errorf("remove container %s: %v", run.Name, err)
+					}
+				}
+			})
+
+			round, err := measure.Together(ctx, runtime, measure.Config{
+				Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second, KeepFailed: tt.keepFailed,
+			}, count)
+			if tt.interrupt != errors.Is(err, context.Canceled) || (err != nil && !tt.interrupt) {
+				t.Fatalf("Together() error = %v, want interrupted %v", err, tt.interrupt)
+			}
+			if round.Ready() != (tt.wantOutcome == measure.Ready) {
+				t.Errorf("Together() = %+v, want outcome %q", round, tt.wantOutcome)
+			}
+			if overlapped, known := round.Overlapped(); overlapped != tt.wantOverlapped || known != tt.wantKnown {
+				t.Errorf("Overlapped() = %v, %v, want %v, %v (start gap %v)",
+					overlapped, known, tt.wantOverlapped, tt.wantKnown, round.StartGap())
+			}
+			for i, result := range round.Results {
+				if result.Outcome != tt.wantOutcome || (result.KeptID != "") != (tt.keepFailed && i == 0) {
+					t.Errorf("container %d = %+v, want outcome %q", i+1, result, tt.wantOutcome)
+				}
+			}
+
+			if len(runtime.runs) != count {
+				t.Fatalf("created runs = %v, want %d", runtime.runs, count)
+			}
+			listCtx, cancelList := cleanupContext()
+			defer cancelList()
+			for i, run := range runtime.runs {
+				output, err := runtime.Client.run(listCtx, "", "container", "ls", "--all", "--quiet",
+					"--filter", "label="+labelRunID+"="+run.ID)
+				if err != nil {
+					t.Fatalf("list containers: %v", err)
+				}
+				if (output != "") != (tt.keepFailed && i == 0) {
+					t.Errorf("container %d left = %q", i+1, output)
+				}
+			}
+		})
+	}
+}

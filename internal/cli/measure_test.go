@@ -346,6 +346,28 @@ func TestRunHolds(t *testing.T) {
 	}
 }
 
+// 앞의 회차가 성공 횟수를 채웠어도 컨테이너를 남기고 멈췄으면 추천하지 않는다.
+func TestRunHoldsAfterKeepingLaterRun(t *testing.T) {
+	runtime := newReadyRuntime(t)
+	runtime.before = func(run int) error {
+		if run == 4 {
+			runtime.address = ""
+		}
+		return nil
+	}
+	var stdout, stderr bytes.Buffer
+	if got := Run(t.Context(), measureArgs("--runs", "5", "--keep-failed"), runtime, &stdout, &stderr); got != exitNotReady {
+		t.Errorf("Run() = %d, want %d", got, exitNotReady)
+	}
+	if !strings.Contains(stdout.String(), "5 requested, 4 completed") || !strings.Contains(stdout.String(), heldText) ||
+		strings.Contains(stdout.String(), "failureThreshold") {
+		t.Errorf("stdout = %q, want four runs and reasons without yaml", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "docker rm -v kept-id") {
+		t.Errorf("stderr = %q, want the kept container", stderr.String())
+	}
+}
+
 // limitedWriter는 정해진 바이트까지만 쓰고 그 뒤에는 디스크가 가득 찬 것처럼 실패한다.
 type limitedWriter struct {
 	bytes.Buffer

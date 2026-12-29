@@ -251,7 +251,6 @@ func TestStartupInterrupted(t *testing.T) {
 }
 
 func TestStartupRuntimeErrors(t *testing.T) {
-	errRuntime := errors.New("runtime failed")
 	tests := []struct {
 		name          string
 		runtime       *fakeRuntime
@@ -291,7 +290,6 @@ func TestStartupRuntimeErrors(t *testing.T) {
 }
 
 func TestStartupKeepFailed(t *testing.T) {
-	errRuntime := errors.New("runtime failed")
 	unready := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
 	tests := []struct {
 		name          string

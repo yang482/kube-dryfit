@@ -47,6 +47,8 @@ kube-dryfit/
 │   │   ├── repeat_test.go
 │   │   ├── startup.go
 │   │   ├── startup_test.go
+│   │   ├── together.go           # 함께 시작한 컨테이너의 측정과 정리
+│   │   ├── together_test.go
 │   │   └── shutdown.go           # 종료 측정 단계
 │   ├── recommend/
 │   │   ├── startup.go
@@ -118,7 +120,7 @@ kube-dryfit/
 ### 중단 신호와 컨테이너 정리
 
 1. 진입점의 `run`에서 `signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)`으로 Ctrl+C와 SIGTERM을 받는다. `defer stop()`으로 신호 등록을 해제한다. 취소되면 새 회차를 시작하지 않는다. 두 신호는 구분하지 않고 같은 종료 코드를 쓴다.
-2. 회차마다 고유 ID와 컨테이너 이름을 정한다. **`docker create` 호출 전에** 회차 함수에서 `defer`로 정리를 등록한다. 생성 요청에는 이미지를 내려받지 않도록 `--pull never`를 붙이고, `--name`과 라벨 `io.kube-dryfit.managed=true`, `io.kube-dryfit.run-id=<회차 ID>`를 지정한다.
+2. 컨테이너마다 고유 ID와 이름을 정한다. **`docker create` 호출 전에** 회차 함수에서 `defer`로 정리를 등록한다. 한 회차에 컨테이너가 여러 개면 진행 중인 작업이 모두 끝난 뒤 동시에 정리하고, 일부가 실패해도 나머지를 끝까지 기다린다. 생성 요청에는 이미지를 내려받지 않도록 `--pull never`를 붙이고, `--name`과 라벨 `io.kube-dryfit.managed=true`, `io.kube-dryfit.run-id=<회차 ID>`를 지정한다.
 3. 정리를 시작할 때 `context.WithTimeout(context.Background(), timeout)`으로 독립된 컨텍스트를 만들고 정리가 끝나면 해제한다. 아래 기한에는 조회와 재확인 시간도 포함한다.
 4. 두 라벨로 컨테이너를 조회한다. **이름과 두 라벨이 모두 일치할 때만** 확인한 컨테이너 ID로 중지하거나 삭제한다. 라벨은 일치하지만 이름이 다르면 건드리지 않고 바로 정리 오류로 보고한다.
 5. 이름 충돌, 이미지 없음, 허용 범위를 벗어난 자원 제한, 잘못된 환경 변수 파일처럼 생성되지 않은 것이 분명한 경우를 빼면 생성 오류는 결과가 불확실한 것으로 본다. 이때는 정리 기한까지 재확인하고, 끝내 찾지 못하면 정리 오류로 보고한다.

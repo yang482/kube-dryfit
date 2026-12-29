@@ -115,13 +115,18 @@ const (
 type StartupResult struct {
 	Outcome Outcome
 
+	// StartedAt은 런타임이 기록한 컨테이너 시작 시각이다.
+	StartedAt time.Time
 	// ReadyAfter는 런타임이 기록한 시작 시각부터 첫 성공 응답의 헤더를 받은 시각까지다. Ready일 때만 쓴다.
 	ReadyAfter time.Duration
 	// HostElapsed는 시작 요청 직전부터 같은 응답까지를 호스트의 단조 시계로 잰 값이다. Ready일 때만 쓴다.
 	HostElapsed time.Duration
 
-	// ExitCode는 Exited일 때만 쓴다.
+	// ExitCode는 Exited이거나 ExitedAfterReady일 때만 쓴다.
 	ExitCode int
+	// ExitedAfterReady는 준비됐지만 함께 시작한 나머지의 결과가 모두 나온 직후 확인하니 종료돼 있었음을 뜻한다.
+	// Outcome은 Ready다. 컨테이너 하나만 잴 때는 확인하지 않는다.
+	ExitedAfterReady bool
 	// LastStatus와 LastError는 마지막으로 끝난 HTTP 요청의 결과다. 둘 중 하나만 채운다.
 	LastStatus int
 	LastError  error
@@ -158,60 +163,11 @@ func (e *CleanupError) Error() string {
 
 func (e *CleanupError) Unwrap() error { return e.Err }
 
-// Startup은 새 컨테이너로 준비 시간을 한 번 재고 컨테이너를 정리한다.
-// cfg.KeepFailed이면 앱이 준비되지 않은 컨테이너는 중지한 뒤 남긴다.
-// 앱의 조기 종료와 시간 초과는 오류가 아니라 결과로 반환한다.
+// Startup은 새 컨테이너 하나로 준비 시간을 재고 정리한다. 실패를 다루는 방법은 Together와 같다.
 // 정리에 실패하면 이미 얻은 결과도 오류와 함께 반환한다.
-func Startup(ctx context.Context, runtime Runtime, cfg Config) (result StartupResult, err error) {
-	run := newRun()
-	uncertain := false
-	defer func() {
-		notReady := result.Outcome == Exited || result.Outcome == TimedOut
-		if cfg.KeepFailed && notReady && err == nil && ctx.Err() == nil {
-			result.KeptID, err = preserve(ctx, runtime, run)
-			if ctx.Err() == nil {
-				return
-			}
-			// 남기는 도중에 중단되면 일반 정리로 바꾼다.
-			result.KeptID, err = "", nil
-		}
-
-		// 중단 신호를 받은 뒤에도 정리할 수 있도록 ctx와 분리한다.
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-		defer cancel()
-		if removeErr := runtime.Remove(cleanupCtx, run, uncertain); removeErr != nil {
-			err = errors.Join(err, &CleanupError{Container: run.Name, RunID: run.ID, Err: removeErr})
-		}
-	}()
-
-	id, err := runtime.Create(ctx, Spec{
-		Run:     run,
-		Image:   cfg.Image,
-		Port:    cfg.Port,
-		Limits:  cfg.Limits,
-		Network: cfg.Network,
-		EnvFile: cfg.EnvFile,
-	})
-	if err != nil {
-		uncertain = errors.Is(err, ErrCreateUncertain)
-		return StartupResult{}, fmt.Errorf("create container: %w", err)
-	}
-
-	requestedAt := time.Now()
-	if err := runtime.Start(ctx, id); err != nil {
-		return StartupResult{}, fmt.Errorf("start container: %w", err)
-	}
-	return observe(ctx, runtime, id, cfg, requestedAt)
-}
-
-func preserve(ctx context.Context, runtime Runtime, run Run) (string, error) {
-	preserveCtx, cancel := context.WithTimeout(ctx, preserveTimeout)
-	defer cancel()
-	id, err := runtime.Preserve(preserveCtx, run)
-	if err != nil {
-		return "", &CleanupError{Container: run.Name, RunID: run.ID, Err: err}
-	}
-	return id, nil
+func Startup(ctx context.Context, runtime Runtime, cfg Config) (StartupResult, error) {
+	round, err := Together(ctx, runtime, cfg, 1)
+	return round.Results[0], err
 }
 
 func newRun() Run {
@@ -221,8 +177,12 @@ func newRun() Run {
 	return Run{ID: id, Name: "kube-dryfit-" + id}
 }
 
-// observe는 준비, 종료, 시간 초과 중 먼저 일어난 일을 기록한다.
-func observe(ctx context.Context, runtime Runtime, id string, cfg Config, requestedAt time.Time) (StartupResult, error) {
+// observe는 컨테이너를 시작하고 준비, 종료, 시간 초과 중 먼저 일어난 일을 기록한다.
+func observe(ctx context.Context, runtime Runtime, id string, cfg Config) (StartupResult, error) {
+	requestedAt := time.Now()
+	if err := runtime.Start(ctx, id); err != nil {
+		return StartupResult{}, fmt.Errorf("start container: %w", err)
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, cfg.MaxWait)
 	defer cancel()
 
@@ -231,6 +191,7 @@ func observe(ctx context.Context, runtime Runtime, id string, cfg Config, reques
 		return StartupResult{}, fmt.Errorf("inspect container: %w", err)
 	}
 	result := StartupResult{
+		StartedAt:         state.StartedAt,
 		CPUUnconfirmed:    !cfg.Limits.cpuMatches(state.Limits),
 		MemoryUnconfirmed: !cfg.Limits.memoryMatches(state.Limits),
 	}

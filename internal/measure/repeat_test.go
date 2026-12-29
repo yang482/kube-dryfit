@@ -150,7 +150,6 @@ func TestRepeatPassesEnvironment(t *testing.T) {
 }
 
 func TestRepeatStops(t *testing.T) {
-	errRuntime := errors.New("runtime failed")
 	tests := []struct {
 		name     string
 		runtime  *fakeRuntime
