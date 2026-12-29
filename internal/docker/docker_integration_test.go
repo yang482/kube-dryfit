@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -598,5 +599,53 @@ func TestIntegrationTogether(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// exitedRuntime은 준비된 컨테이너의 상태를 다시 조회하기 전에 실제로 종료되기를 기다린다.
+type exitedRuntime struct {
+	*groupRecorder
+	mu        sync.Mutex
+	inspected map[string]bool
+}
+
+func (r *exitedRuntime) Inspect(ctx context.Context, id string, port int) (measure.State, error) {
+	r.mu.Lock()
+	again := r.inspected[id]
+	r.inspected[id] = true
+	r.mu.Unlock()
+	if again {
+		if _, err := r.Wait(ctx, id); err != nil {
+			return measure.State{}, err
+		}
+	}
+	return r.groupRecorder.Inspect(ctx, id, port)
+}
+
+func TestIntegrationExitAfterReady(t *testing.T) {
+	image := buildSample(t, "SAMPLE_MODE=exit-after-ready")
+	ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
+	defer cancel()
+	runtime := &exitedRuntime{groupRecorder: &groupRecorder{Client: New()}, inspected: map[string]bool{}}
+
+	round, err := measure.Together(ctx, runtime, measure.Config{
+		Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second,
+	}, 2)
+	if err != nil {
+		t.Fatalf("Together() error = %v", err)
+	}
+	if round.Ready() {
+		t.Error("Ready() = true, want false")
+	}
+	for i, result := range round.Results {
+		if result.Outcome != measure.Ready || !result.ExitedAfterReady || result.ExitCode != 1 || result.HostElapsed <= 0 {
+			t.Errorf("container %d = %+v, want ready and then exit code 1", i+1, result)
+		}
+	}
+	for _, run := range runtime.runs {
+		output, err := runtime.Client.run(ctx, "", "container", "ls", "--all", "--quiet", "--filter", "label="+labelRunID+"="+run.ID)
+		if err != nil || output != "" {
+			t.Errorf("container %s left = %q, %v", run.Name, output, err)
+		}
 	}
 }

@@ -19,6 +19,8 @@ go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /re
 
 Each run measures the time to readiness in a new container. The output shows individual results along with the minimum, median, and maximum, followed by the calculation and a `startupProbe` YAML snippet, or the reasons for withholding one. Add the snippet to the matching container under `spec.template.spec.containers[]` in your Deployment. A recommendation requires `--cpu`, `--memory`, and at least 3 runs. Containers used for the measurement are removed automatically.
 
+Containers can start more slowly when several start together, for example after a server reboots or when you scale up. Set `--concurrency` to the number that may start together on one node to compare it with single starts and base the recommendation on the slower condition. If the measuring machine has more CPUs than the target node, the slowdown from starting together may appear smaller than it really is. Compare the CPU count and resource limits shown in the output with your deployment environment.
+
 | Option | Default | Meaning |
 |---|---|---|
 | `--cpu` | Not specified | CPU limit such as `500m` or `0.5`, or `none` for no limit |

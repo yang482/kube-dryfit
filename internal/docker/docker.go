@@ -174,6 +174,9 @@ func (c *Client) Check(ctx context.Context, cfg measure.Config) (measure.Target,
 	if image.ID == "" {
 		return measure.Target{}, fmt.Errorf("find local image %q: docker returned no image id", cfg.Image)
 	}
+	if image.OS != "linux" {
+		return measure.Target{}, fmt.Errorf("image %q is for %q; only linux container images are supported", cfg.Image, image.OS)
+	}
 
 	target := measure.Target{
 		ImageID:       image.ID,

@@ -112,6 +112,23 @@ func TestCheckWithoutHostInformation(t *testing.T) {
 	}
 }
 
+// Linux 컨테이너용이 아닌 이미지는 만들기 전에 거절한다.
+func TestCheckRejectsUnsupportedImage(t *testing.T) {
+	for _, system := range []string{"windows", ""} {
+		client := &Client{run: func(_ context.Context, _ string, args ...string) (string, error) {
+			if args[0] == "image" {
+				return `{"id":"sha256:image","os":"` + system + `","arch":"amd64"}`, nil
+			}
+			output, _ := checkResponse(args)
+			return output, nil
+		}}
+		target, err := client.Check(t.Context(), measure.Config{Image: "api:local"})
+		if err == nil || !strings.Contains(err.Error(), "only linux container images") || target.ImageID != "" {
+			t.Errorf("Check() with os %q = %+v, %v, want an unsupported image error", system, target, err)
+		}
+	}
+}
+
 func TestCheckNetwork(t *testing.T) {
 	tests := []struct {
 		name    string

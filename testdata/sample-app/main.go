@@ -1,8 +1,9 @@
 // Command sample-app은 kube-dryfit 측정을 검증하기 위한 HTTP 앱이다.
-// 시작 지연, 시작 중 종료, 계속 준비되지 않는 상태를 환경 변수로 재현한다.
+// 시작 지연, 시작 중 종료, 계속 준비되지 않는 상태, 준비된 뒤 종료를 환경 변수로 재현한다.
 //
 //	SAMPLE_START_DELAY  포트를 열거나 종료하기 전에 기다릴 시간. 예: 3s (기본 0s)
-//	SAMPLE_MODE         ready(기본), exit(코드 1로 종료), unready(/ready가 계속 503)
+//	SAMPLE_MODE         ready(기본), exit(코드 1로 종료), unready(/ready가 계속 503),
+//	                    exit-after-ready(/ready에 한 번 성공 응답한 뒤 코드 1로 종료)
 package main
 
 import (
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -27,9 +29,14 @@ const (
 	modeReady   = "ready"
 	modeExit    = "exit"
 	modeUnready = "unready"
+
+	modeExitAfterReady = "exit-after-ready"
 )
 
-var errStartupFailed = errors.New("startup failed as requested")
+var (
+	errStartupFailed    = errors.New("startup failed as requested")
+	errExitedAfterReady = errors.New("exited after ready as requested")
+)
 
 type config struct {
 	startDelay time.Duration
@@ -77,10 +84,10 @@ func loadConfig(getenv func(string) string) (config, error) {
 
 	if value := getenv(envMode); value != "" {
 		switch value {
-		case modeReady, modeExit, modeUnready:
+		case modeReady, modeExit, modeUnready, modeExitAfterReady:
 			cfg.mode = value
 		default:
-			return config{}, fmt.Errorf("%s must be one of %s, %s, %s", envMode, modeReady, modeExit, modeUnready)
+			return config{}, fmt.Errorf("%s must be one of %s, %s, %s, %s", envMode, modeReady, modeExit, modeUnready, modeExitAfterReady)
 		}
 	}
 	return cfg, nil
@@ -104,8 +111,15 @@ func serve(ctx context.Context, cfg config, listen func() (net.Listener, error))
 		return fmt.Errorf("listen: %w", err)
 	}
 
+	exit := make(chan struct{})
+	var once sync.Once
+	onReady := func() {
+		if cfg.mode == modeExitAfterReady {
+			once.Do(func() { close(exit) })
+		}
+	}
 	server := &http.Server{
-		Handler:           newHandler(cfg.mode),
+		Handler:           newHandler(cfg.mode, onReady),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	serveErr := make(chan error, 1)
@@ -113,21 +127,26 @@ func serve(ctx context.Context, cfg config, listen func() (net.Listener, error))
 		serveErr <- server.Serve(listener)
 	}()
 
+	var result error
 	select {
 	case err := <-serveErr:
 		return fmt.Errorf("serve http: %w", err)
+	case <-exit:
+		result = errExitedAfterReady
 	case <-ctx.Done():
 	}
+	// 진행 중인 응답을 마친 뒤 끝낸다.
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shut down http server: %w", err)
 	}
-	return nil
+	return result
 }
 
-func newHandler(mode string) http.Handler {
+// newHandler는 /ready에 성공으로 응답할 때마다 onReady를 호출한다.
+func newHandler(mode string, onReady func()) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) {
 		if mode == modeUnready {
@@ -135,6 +154,7 @@ func newHandler(mode string) http.Handler {
 			return
 		}
 		fmt.Fprintln(w, "ready")
+		onReady()
 	})
 	return mux
 }

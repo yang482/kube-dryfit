@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ func TestLoadConfig(t *testing.T) {
 			want: config{startDelay: 1500 * time.Millisecond, mode: modeExit},
 		},
 		{name: "unready", env: map[string]string{envMode: modeUnready}, want: config{mode: modeUnready}},
+		{name: "exit after ready", env: map[string]string{envMode: modeExitAfterReady}, want: config{mode: modeExitAfterReady}},
 		{name: "delay without unit", env: map[string]string{envStartDelay: "3"}, wantErr: true},
 		{name: "negative delay", env: map[string]string{envStartDelay: "-1s"}, wantErr: true},
 		{name: "unknown mode", env: map[string]string{envMode: "unknown"}, wantErr: true},
@@ -56,9 +58,13 @@ func TestReadyHandler(t *testing.T) {
 		t.Run(tt.mode, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			request := httptest.NewRequest(http.MethodGet, "/ready", nil)
-			newHandler(tt.mode).ServeHTTP(recorder, request)
+			ready := 0
+			newHandler(tt.mode, func() { ready++ }).ServeHTTP(recorder, request)
 			if recorder.Code != tt.want {
 				t.Errorf("GET /ready status = %d, want %d", recorder.Code, tt.want)
+			}
+			if got := ready == 1; got != (tt.want == http.StatusOK) {
+				t.Errorf("onReady calls = %d after status %d", ready, recorder.Code)
 			}
 		})
 	}
@@ -151,6 +157,41 @@ func TestServeRespondsAndShutsDown(t *testing.T) {
 		}
 	case <-time.After(2 * shutdownTimeout):
 		t.Fatal("serve() did not stop after cancellation")
+	}
+}
+
+// 첫 성공 응답은 끝까지 전달하고 스스로 종료한다.
+func TestServeExitsAfterReady(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(t.Context(), config{mode: modeExitAfterReady}, func() (net.Listener, error) { return listener, nil })
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	response, err := client.Get("http://" + listener.Addr().String() + "/ready")
+	if err != nil {
+		t.Fatalf("GET /ready: %v", err)
+	}
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil || string(body) != "ready\n" {
+		t.Errorf("GET /ready body = %q, %v, want %q", body, err, "ready\n")
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Errorf("GET /ready status = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, errExitedAfterReady) {
+			t.Errorf("serve() error = %v, want %v", err, errExitedAfterReady)
+		}
+	case <-time.After(2 * shutdownTimeout):
+		t.Fatal("serve() did not exit after becoming ready")
 	}
 }
 

@@ -47,7 +47,7 @@ jobs:
           go vet ./... ./testdata/sample-app
           go vet -tags=integration ./...
       - name: Test
-        run: go test ./... ./testdata/sample-app
+        run: go test -race ./... ./testdata/sample-app
       # go run은 종료 코드를 바꾸므로 빌드한 실행 파일로 확인한다
       - name: Build and check exit codes
         run: |
@@ -91,9 +91,21 @@ jobs:
           expect 0 ./kube-dryfit "${args[@]}" > ready.txt
           cat ready.txt
           # 마지막에 출력한 YAML 조각만 꺼내 추천값을 확인한다
-          sed -n '/^startupProbe:/,$p' ready.txt > probe.yaml
-          printf '%s\n' 'startupProbe:' '  httpGet:' '    path: /ready' '    port: 8080' \
-            '  periodSeconds: 5' '  timeoutSeconds: 1' '  failureThreshold: 6' | diff - probe.yaml
+          check_probe() {
+            printf '%s\n' 'startupProbe:' '  httpGet:' '    path: /ready' '    port: 8080' \
+              '  periodSeconds: 5' '  timeoutSeconds: 1' '  failureThreshold: 6' |
+              diff - <(sed -n '/^startupProbe:/,$p' "$1")
+          }
+          check_probe ready.txt
+
+          # 장비가 느려도 첫 컨테이너가 준비되기 전에 모두 시작하도록 준비를 늦춘다
+          echo 'SAMPLE_START_DELAY=2s' > concurrent.env
+          expect 0 ./kube-dryfit "${args[@]}" --concurrency 4 --env-file concurrent.env > concurrent.txt
+          cat concurrent.txt
+          check_probe concurrent.txt
+          grep -qF '[4 concurrent] runs: 3 requested, 3 completed, 3 ready, 0 failed' concurrent.txt
+          grep -qF '(samples: 12)' concurrent.txt
+          grep -qxF '# Measured single and 4 concurrent starts; other counts not verified' concurrent.txt
 
           expect 3 ./kube-dryfit "${args[@]}" --env-file exit.env > held.txt
           cat held.txt
@@ -101,6 +113,26 @@ jobs:
 
           expect 1 ./kube-dryfit "${args[@]}" --runs 1 > /dev/full
           expect 130 timeout --preserve-status -s INT 5 ./kube-dryfit "${args[@]}" --env-file unready.env
+
+          # 컨테이너 4개가 모두 실행 중일 때 중단한다
+          echo 'SAMPLE_START_DELAY=5s' > slow.env
+          ./kube-dryfit "${args[@]}" --runs 1 --concurrency 4 --env-file slow.env > interrupted.txt &
+          pid=$!
+          running=0
+          for _ in {1..150}; do
+            running=$(docker ps -q --filter label=io.kube-dryfit.managed=true | wc -l)
+            if [ "$running" -eq 4 ] || ! kill -0 "$pid" 2> /dev/null; then break; fi
+            sleep 0.2
+          done
+          kill -INT "$pid" || true
+          code=0
+          wait "$pid" || code=$?
+          cat interrupted.txt
+          [ "$running" -eq 4 ] || { echo "$running containers running, want 4"; exit 1; }
+          [ "$code" -eq 130 ] || { echo "exit code $code, want 130"; exit 1; }
+          grep -qF '[single] runs: 1 requested, 1 completed' interrupted.txt
+          grep -qF '[4 concurrent] runs: 1 requested, 0 completed' interrupted.txt
+          if grep -q '^startupProbe:' interrupted.txt; then echo "interrupted result contains YAML"; exit 1; fi
       - name: Check that no container is left
         if: always()
         run: |
