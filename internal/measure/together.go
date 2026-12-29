@@ -12,6 +12,8 @@ import (
 type Round struct {
 	// Results는 컨테이너 번호 순서다. 결과를 얻기 전에 측정이 끝난 컨테이너의 Outcome은 비어 있다.
 	Results []StartupResult
+	// complete는 모든 결과를 얻고 필요한 재확인까지 마쳤음을 뜻한다. 정리에 실패해도 바뀌지 않는다.
+	complete bool
 }
 
 // Ready는 회차가 성공했는지 알려준다. 컨테이너가 하나면 첫 정상 응답을 받았을 때 성공이다.
@@ -65,6 +67,15 @@ func (r Round) startRange() (first, last time.Time) {
 		}
 	}
 	return first, last
+}
+
+func (r Round) keptID() string {
+	for _, result := range r.Results {
+		if result.KeptID != "" {
+			return result.KeptID
+		}
+	}
+	return ""
 }
 
 // firstFailed는 앱이 실패한 컨테이너 중 가장 앞선 번호다. 없으면 -1이다.
@@ -130,9 +141,12 @@ func Together(ctx context.Context, runtime Runtime, cfg Config, count int) (roun
 	}
 	// 하나만 재면 기다릴 나머지가 없으므로 첫 정상 응답으로 측정을 마친다.
 	if count > 1 {
-		err = checkStillRunning(ctx, runtime, cfg, members, round.Results)
+		if err := checkStillRunning(ctx, runtime, cfg, members, round.Results); err != nil {
+			return round, err
+		}
 	}
-	return round, err
+	round.complete = true
+	return round, nil
 }
 
 // observeAll은 컨테이너들을 함께 시작하고 각각의 결과를 results에 담는다.

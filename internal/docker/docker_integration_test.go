@@ -138,11 +138,11 @@ func TestIntegrationStartup(t *testing.T) {
 			defer cancel()
 			runtime := &recorder{Client: New()}
 
-			result, err := measure.Startup(ctx, runtime, measure.Config{
+			result, err := startup(ctx, runtime, measure.Config{
 				Image: image, Port: 8080, Path: "/ready", MaxWait: tt.maxWait,
 			})
 			if err != nil {
-				t.Fatalf("Startup() error = %v", err)
+				t.Fatalf("startup() error = %v", err)
 			}
 			tt.check(t, result)
 			runtime.assertRemoved(t)
@@ -221,11 +221,11 @@ func TestIntegrationEndpointIsPinned(t *testing.T) {
 	runtime := &recorder{Client: New()}
 	report, err := measure.Repeat(t.Context(), runtime, measure.Config{
 		Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second,
-	}, 2, func(number int, _ measure.StartupResult) {
+	}, 2, measure.Progress{Round: func(number int, _ measure.Round) {
 		if number == 1 {
 			t.Setenv("DOCKER_HOST", "unix:///nonexistent/other.sock")
 		}
-	})
+	}})
 	if err != nil || report.Single.Ready() != 2 {
 		t.Errorf("Repeat() = %+v, %v, want two ready runs", report, err)
 	}
@@ -282,21 +282,21 @@ func TestIntegrationEnvFile(t *testing.T) {
 				t.Fatalf("write env file: %v", err)
 			}
 			runtime := &recorder{Client: New()}
-			result, err := measure.Startup(t.Context(), runtime, measure.Config{
+			result, err := startup(t.Context(), runtime, measure.Config{
 				Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second, EnvFile: path,
 			})
 			runtime.assertRemoved(t)
 			if !tt.wantErr {
 				if err != nil || result.Outcome != measure.Exited {
-					t.Errorf("Startup() = %+v, %v, want the app to exit", result, err)
+					t.Errorf("startup() = %+v, %v, want the app to exit", result, err)
 				}
 				return
 			}
 			if err == nil || errors.Is(err, measure.ErrCreateUncertain) || !strings.Contains(err.Error(), "invalid format") {
-				t.Errorf("Startup() error = %v, want a definite env file error", err)
+				t.Errorf("startup() error = %v, want a definite env file error", err)
 			}
 			if err != nil && strings.Contains(err.Error(), secret) {
-				t.Errorf("Startup() error exposes the env file: %v", err)
+				t.Errorf("startup() error exposes the env file: %v", err)
 			}
 		})
 	}
@@ -326,7 +326,7 @@ func TestIntegrationNetwork(t *testing.T) {
 		attached, _ = runtime.Client.run(t.Context(), "", "container", "inspect",
 			"--format", "{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}", runtime.run.Name)
 	}
-	report, err := measure.Repeat(t.Context(), runtime, cfg, 1, func(int, measure.StartupResult) {})
+	report, err := measure.Repeat(t.Context(), runtime, cfg, 1, measure.Progress{})
 	if err != nil || report.Single.Ready() != 1 {
 		t.Errorf("Repeat() = %+v, %v, want one ready run", report, err)
 	}
@@ -338,7 +338,7 @@ func TestIntegrationNetwork(t *testing.T) {
 	for _, network := range []string{internal, "host", "none", bridge + "-missing"} {
 		cfg.Network = network
 		runtime := &recorder{Client: New()}
-		if _, err := measure.Repeat(t.Context(), runtime, cfg, 1, func(int, measure.StartupResult) {}); err == nil {
+		if _, err := measure.Repeat(t.Context(), runtime, cfg, 1, measure.Progress{}); err == nil {
 			t.Errorf("Repeat() with network %q: error = nil, want an error", network)
 		}
 		if runtime.run.ID != "" {
@@ -370,7 +370,7 @@ func TestIntegrationKeepFailed(t *testing.T) {
 
 			report, err := measure.Repeat(t.Context(), runtime, measure.Config{
 				Image: image, Port: 8080, Path: "/ready", MaxWait: time.Second, KeepFailed: true,
-			}, 3, func(int, measure.StartupResult) {})
+			}, 3, measure.Progress{})
 			if err != nil {
 				t.Fatalf("Repeat() error = %v", err)
 			}
@@ -394,12 +394,12 @@ func TestIntegrationLimits(t *testing.T) {
 		cfg := cfg
 		cfg.Limits = measure.Limits{MilliCPU: limit(500), MemoryBytes: limit(64 << 20)}
 		runtime := &recorder{Client: New()}
-		result, err := measure.Startup(t.Context(), runtime, cfg)
+		result, err := startup(t.Context(), runtime, cfg)
 		if err != nil {
-			t.Fatalf("Startup() error = %v", err)
+			t.Fatalf("startup() error = %v", err)
 		}
 		if result.Outcome != measure.Ready || result.CPUUnconfirmed || result.MemoryUnconfirmed {
-			t.Errorf("Startup() = %+v, want ready with confirmed limits", result)
+			t.Errorf("startup() = %+v, want ready with confirmed limits", result)
 		}
 		runtime.assertRemoved(t)
 	})
@@ -411,9 +411,9 @@ func TestIntegrationLimits(t *testing.T) {
 		} {
 			cfg := cfg
 			cfg.Limits = limits
-			_, err := measure.Startup(t.Context(), New(), cfg)
+			_, err := startup(t.Context(), New(), cfg)
 			if err == nil || errors.Is(err, measure.ErrCreateUncertain) {
-				t.Errorf("%s: Startup() error = %v, want a definite rejection", name, err)
+				t.Errorf("%s: startup() error = %v, want a definite rejection", name, err)
 			}
 		}
 	})
@@ -442,11 +442,11 @@ func TestIntegrationRepeatKeepsImage(t *testing.T) {
 	defer cancel()
 	report, err := measure.Repeat(ctx, New(), measure.Config{
 		Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second,
-	}, 3, func(number int, _ measure.StartupResult) {
+	}, 3, measure.Progress{Round: func(number int, _ measure.Round) {
 		if number == 1 {
 			tag(other, image)
 		}
-	})
+	}})
 	if err != nil {
 		t.Fatalf("Repeat() error = %v", err)
 	}
@@ -467,11 +467,11 @@ func TestIntegrationInterruptRemovesContainer(t *testing.T) {
 	defer cancel()
 	runtime := &recorder{Client: New(), started: cancel}
 
-	_, err := measure.Startup(ctx, runtime, measure.Config{
+	_, err := startup(ctx, runtime, measure.Config{
 		Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second,
 	})
 	if !errors.Is(err, context.Canceled) {
-		t.Errorf("Startup() error = %v, want %v", err, context.Canceled)
+		t.Errorf("startup() error = %v, want %v", err, context.Canceled)
 	}
 	runtime.assertRemoved(t)
 }

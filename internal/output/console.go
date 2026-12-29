@@ -2,7 +2,6 @@
 package output
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -59,27 +58,109 @@ func (c *Console) seconds(d time.Duration) string {
 	return c.text(secondsFormat, measure.CeilMillisecond(d).Seconds())
 }
 
+// label은 비교 측정에서 조건을 구분하는 머리말이다. 단독으로만 측정하면 비어 있다.
+func (c *Console) label(cfg measure.Config, concurrency int) string {
+	switch {
+	case cfg.Concurrency <= 1 || concurrency == 0:
+		return ""
+	case concurrency == 1:
+		return c.text(singleLabel)
+	default:
+		return c.text(concurrentLabel, concurrency)
+	}
+}
+
 // Start는 측정하기 전에 경고와 조건을 알린다.
 func (c *Console) Start(cfg measure.Config, runs int) {
 	c.notice(warnTestData)
 	if cfg.KeepFailed {
 		c.notice(warnKeepFailed)
 	}
-	c.notice(measuring, cfg.Image, runs, cfg.MaxWait)
+	if cfg.Concurrency <= 1 {
+		c.notice(measuring, cfg.Image, runs, cfg.MaxWait)
+		return
+	}
+	c.notice(warnConcurrent, cfg.Concurrency)
+	if cfg.Limits.MemoryBytes.Value == 0 {
+		c.notice(warnNoMemoryLimit, cfg.Concurrency)
+	}
+	c.notice(measuringBoth, cfg.Image, runs, cfg.Concurrency, runs*(1+cfg.Concurrency), cfg.MaxWait)
 }
 
-// Run은 끝난 회차의 결과를 표시한다.
-func (c *Console) Run(number, total int, result measure.StartupResult) {
-	c.result(runLine, number, total, c.describe(result))
-	if result.ClockSuspect() {
-		c.notice(warnClock, number)
+// Checked는 함께 시작할 컨테이너의 메모리 제한을 합치면 장비의 메모리를 넘는지 알린다.
+func (c *Console) Checked(cfg measure.Config, target measure.Target) {
+	if cfg.Concurrency <= 1 || target.HostError != nil {
+		return
 	}
-	if result.CPUUnconfirmed {
-		c.notice(warnCPU, number)
+	// 곱하면 넘칠 수 있으므로 나눠서 비교한다.
+	if cfg.Limits.MemoryBytes.Value > target.HostMemory/int64(cfg.Concurrency) {
+		c.notice(warnHostMemory, cfg.Concurrency, c.memory(cfg.Limits.MemoryBytes), gibibytes(target.HostMemory))
 	}
-	if result.MemoryUnconfirmed {
-		c.notice(warnMemory, number)
+}
+
+// Round는 끝난 회차의 결과를 표시한다.
+func (c *Console) Round(cfg measure.Config, number, total int, round measure.Round) {
+	label := c.label(cfg, len(round.Results))
+	if len(round.Results) == 1 {
+		fmt.Fprintln(c.stdout, label+c.text(runLine, number, total, c.describe(round.Results[0])))
+	} else {
+		fmt.Fprintln(c.stdout, label+c.text(runLine, number, total, c.describeGroup(round)))
+		for i, result := range round.Results {
+			switch {
+			case result.ExitedAfterReady:
+				c.result(containerLine, i+1, c.text(exitedAfterReady, result.ExitCode))
+			case result.Outcome != measure.Ready:
+				c.result(containerLine, i+1, c.describe(result))
+			}
+		}
 	}
+
+	warn := func(k key, position string) { fmt.Fprintln(c.stderr, label+c.text(k, position)) }
+	// 여러 개를 함께 시작했으면 어느 컨테이너의 값이 통계에서 빠지는지도 알린다.
+	warnExcluded := func(k key, excluded func(measure.StartupResult) bool) {
+		var containers []string
+		for i, result := range round.Results {
+			if excluded(result) {
+				containers = append(containers, strconv.Itoa(i+1))
+			}
+		}
+		switch {
+		case len(containers) == 0:
+		case len(round.Results) == 1:
+			warn(k, c.text(runPosition, number))
+		default:
+			warn(k, c.text(containerPosition, number, strings.Join(containers, ", ")))
+		}
+	}
+	warnExcluded(warnClock, measure.StartupResult.ClockSuspect)
+	warnExcluded(warnCPU, func(r measure.StartupResult) bool { return r.CPUUnconfirmed })
+	warnExcluded(warnMemory, func(r measure.StartupResult) bool { return r.MemoryUnconfirmed })
+	if overlapped, known := round.Overlapped(); len(round.Results) > 1 && known && !overlapped {
+		warn(warnStartedApart, c.text(runPosition, number))
+	}
+}
+
+// describeGroup은 준비된 컨테이너 수와 준비 시간의 범위를 한 줄로 만든다.
+func (c *Console) describeGroup(round measure.Round) string {
+	var ready int
+	var fastest, slowest time.Duration
+	for _, result := range round.Results {
+		if result.Outcome != measure.Ready {
+			continue
+		}
+		if ready == 0 || result.ReadyAfter < fastest {
+			fastest = result.ReadyAfter
+		}
+		if ready == 0 || result.ReadyAfter > slowest {
+			slowest = result.ReadyAfter
+		}
+		ready++
+	}
+	gap := c.seconds(round.StartGap())
+	if ready == 0 {
+		return c.text(groupNoneReady, len(round.Results), gap)
+	}
+	return c.text(groupReady, ready, len(round.Results), c.seconds(fastest), c.seconds(slowest), gap)
 }
 
 func (c *Console) describe(result measure.StartupResult) string {
@@ -111,7 +192,7 @@ func (c *Console) Summary(report measure.Report) {
 	cpus, memory := c.text(unknown), c.text(unknown)
 	if target.HostError == nil {
 		cpus = strconv.Itoa(target.HostCPUs)
-		memory = fmt.Sprintf("%.1fGiB", float64(target.HostMemory)/gibibyte)
+		memory = gibibytes(target.HostMemory)
 	} else {
 		c.notice(warnHost, target.HostError)
 	}
@@ -123,38 +204,82 @@ func (c *Console) Summary(report measure.Report) {
 	if report.Config.EnvFile != "" {
 		c.result(envFileLine)
 	}
-	c.result(runsLine, report.Requested, len(report.Single), report.Single.Ready(), report.Single.Failed())
-
-	stats, ok := report.Single.Stats()
-	if excluded := report.Single.Ready() - stats.Samples; excluded > 0 {
-		c.result(excludedLine, excluded)
-	}
-	if !ok {
-		c.result(noSamples)
+	c.rounds(c.label(report.Config, 1), excludedLine, report.Requested, report.Single)
+	if !report.Compares() {
 		return
 	}
-	c.result(statsLine, c.seconds(stats.Min), c.seconds(stats.Median), c.seconds(stats.Max), stats.Samples)
+	label := c.label(report.Config, report.Config.Concurrency)
+	if report.ConcurrentSkipped() {
+		fmt.Fprintln(c.stdout, label+c.text(skippedLine, report.Requested))
+		return
+	}
+	c.rounds(label, excludedContainers, report.Requested, report.Concurrent)
+	if ratio, ok := report.Slowdown(); ok {
+		c.result(slowdownLine, report.Config.Concurrency, ratio)
+	}
+}
+
+// rounds는 한 조건의 회차 수와 통계를 표시한다.
+func (c *Console) rounds(label string, excludedKey key, requested int, rounds measure.Rounds) {
+	line := func(k key, args ...any) { fmt.Fprintln(c.stdout, label+c.text(k, args...)) }
+	line(runsLine, requested, len(rounds), rounds.Ready(), rounds.Failed())
+
+	ready := 0
+	for _, round := range rounds {
+		for _, result := range round.Results {
+			if result.Outcome == measure.Ready {
+				ready++
+			}
+		}
+	}
+	stats, ok := rounds.Stats()
+	if excluded := ready - stats.Samples; excluded > 0 {
+		line(excludedKey, excluded)
+	}
+	if !ok {
+		line(noSamples)
+		return
+	}
+	line(statsLine, c.seconds(stats.Min), c.seconds(stats.Median), c.seconds(stats.Max), stats.Samples)
 }
 
 // Recommendation은 계산 근거와 YAML 조각을 표시한다. YAML은 stdout의 마지막에 쓴다.
 func (c *Console) Recommendation(cfg measure.Config, probe recommend.StartupProbe) {
+	slowest := c.seconds(probe.Slowest)
+	scope, basis, yamlSource := c.text(singleInstance), c.text(basisSingle, slowest), c.text(sourceSingle, slowest)
+	if probe.Concurrency > 1 {
+		scope = c.text(comparedScope, probe.Concurrency)
+		switch probe.Basis {
+		case recommend.ConcurrentSlowest:
+			basis = c.text(sourceConcurrent, probe.Concurrency, slowest)
+		case recommend.SingleSlowest:
+			basis = c.text(sourceSingleSlower, probe.Concurrency, slowest)
+		default:
+			basis = c.text(sourceEqual, probe.Concurrency, slowest)
+		}
+		yamlSource = basis
+	}
+
 	fmt.Fprintln(c.stdout)
-	c.result(recommendation, c.text(singleInstance))
-	c.result(basisLine, c.seconds(probe.Slowest), probe.Factor, c.seconds(probe.MinWait), c.seconds(probe.Wait),
+	c.result(recommendation, scope)
+	c.result(basisLine, basis, slowest, probe.Factor, c.seconds(probe.MinWait), c.seconds(probe.Wait),
 		wholeSeconds(probe.Period), probe.FailureThreshold, wholeSeconds(probe.Budget()))
 	fmt.Fprintln(c.stdout)
-	io.WriteString(c.stdout, startupProbeYAML(cfg, probe,
-		c.text(singleInstance),
-		c.text(yamlBasis, c.cpu(cfg.Limits.MilliCPU), c.memory(cfg.Limits.MemoryBytes), c.seconds(probe.Slowest)),
+	io.WriteString(c.stdout, startupProbeYAML(cfg, probe, scope,
+		c.text(yamlBasis, c.cpu(cfg.Limits.MilliCPU), c.memory(cfg.Limits.MemoryBytes), yamlSource),
 	))
 }
 
 // Held는 추천을 보류한 이유를 표시한다. 편차가 이유이면 판정에 쓴 값도 함께 표시한다.
-func (c *Console) Held(holds []recommend.Hold) {
+func (c *Console) Held(cfg measure.Config, holds []recommend.Hold) {
 	fmt.Fprintln(c.stdout)
 	c.result(held)
 	for _, hold := range holds {
-		fmt.Fprintf(c.stdout, "  - %s\n", c.reason(hold))
+		text := c.label(cfg, hold.Concurrency) + c.reason(hold)
+		if hold.Reason == recommend.AppTimedOut && hold.Concurrency > 1 {
+			text += c.text(concurrentTimeout)
+		}
+		fmt.Fprintf(c.stdout, "  - %s\n", text)
 	}
 }
 
@@ -181,15 +306,21 @@ func (c *Console) Kept(id string) { c.notice(keptContainer, id) }
 // Interrupted는 중단된 뒤 정리까지 끝났음을 알린다.
 func (c *Console) Interrupted() { c.notice(interrupted) }
 
-// Error는 오류를 표시한다. 컨테이너가 남아 있을 수 있으면 확인하는 방법을 알린다.
+// Error는 오류를 표시한다. 컨테이너가 남아 있을 수 있으면 하나씩 확인하는 방법을 알린다.
 // 이 회차의 컨테이너인지 확신할 수 없는 경우도 있으므로 삭제는 안내하지 않는다.
 func (c *Console) Error(err error) {
 	c.notice(errorLine, err)
-	var cleanupErr *measure.CleanupError
-	if errors.As(err, &cleanupErr) {
-		c.notice(checkContainer, measure.LabelRunID, cleanupErr.RunID)
+	cleanupErrs := measure.CleanupErrors(err)
+	if len(cleanupErrs) == 0 {
+		return
+	}
+	c.notice(checkContainer)
+	for _, cleanupErr := range cleanupErrs {
+		fmt.Fprintf(c.stderr, "  docker ps --all --filter label=%s=%s\n", measure.LabelRunID, cleanupErr.RunID)
 	}
 }
+
+func gibibytes(bytes int64) string { return fmt.Sprintf("%.1fGiB", float64(bytes)/gibibyte) }
 
 func (c *Console) cpu(limit measure.Limit) string {
 	return c.limit(limit, strconv.FormatInt(limit.Value, 10)+"m")

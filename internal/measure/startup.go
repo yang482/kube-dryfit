@@ -96,10 +96,12 @@ type Config struct {
 	// Network와 EnvFile은 비어 있으면 쓰지 않는다.
 	Network string
 	EnvFile string
-	// KeepFailed는 앱이 준비되지 않은 회차의 컨테이너를 남긴다.
+	// KeepFailed는 앱이 실패한 회차의 컨테이너 하나를 남긴다.
 	KeepFailed bool
 	// MaxWait는 시작 요청이 정상 반환한 뒤부터 센다.
 	MaxWait time.Duration
+	// Concurrency가 2 이상이면 단독 측정에 이어 그 수만큼 함께 시작해 잰다.
+	Concurrency int
 }
 
 // Outcome은 한 회차의 결과다. 빈 값은 결과를 얻기 전에 측정이 끝났음을 뜻한다.
@@ -163,11 +165,22 @@ func (e *CleanupError) Error() string {
 
 func (e *CleanupError) Unwrap() error { return e.Err }
 
-// Startup은 새 컨테이너 하나로 준비 시간을 재고 정리한다. 실패를 다루는 방법은 Together와 같다.
-// 정리에 실패하면 이미 얻은 결과도 오류와 함께 반환한다.
-func Startup(ctx context.Context, runtime Runtime, cfg Config) (StartupResult, error) {
-	round, err := Together(ctx, runtime, cfg, 1)
-	return round.Results[0], err
+// CleanupErrors는 err에 담긴 정리 실패를 모두 순서대로 반환한다.
+func CleanupErrors(err error) []*CleanupError {
+	switch err := err.(type) {
+	case *CleanupError:
+		return []*CleanupError{err}
+	case interface{ Unwrap() []error }:
+		var found []*CleanupError
+		for _, wrapped := range err.Unwrap() {
+			found = append(found, CleanupErrors(wrapped)...)
+		}
+		return found
+	case interface{ Unwrap() error }:
+		return CleanupErrors(err.Unwrap())
+	default:
+		return nil
+	}
 }
 
 func newRun() Run {

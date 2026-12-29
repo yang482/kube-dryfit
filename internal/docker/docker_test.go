@@ -12,6 +12,12 @@ import (
 	"github.com/yang482/kube-dryfit/internal/measure"
 )
 
+// startup은 컨테이너 하나로 한 회차를 측정한다.
+func startup(ctx context.Context, runtime measure.Runtime, cfg measure.Config) (measure.StartupResult, error) {
+	round, err := measure.Together(ctx, runtime, cfg, 1)
+	return round.Results[0], err
+}
+
 // checkResponse는 Check의 조회 명령에 답한다. 다른 명령이면 false를 반환한다.
 func checkResponse(args []string) (string, bool) {
 	switch args[0] {
@@ -179,7 +185,7 @@ func TestEnvFileHidesDockerOutput(t *testing.T) {
 				}}
 				_, err := measure.Repeat(t.Context(), client, measure.Config{
 					Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second, EnvFile: tt.envFile,
-				}, 1, func(int, measure.StartupResult) {})
+				}, 1, measure.Progress{})
 				var cleanupErr *measure.CleanupError
 				if !errors.As(err, &cleanupErr) {
 					t.Fatalf("Repeat() error = %v, want a joined cleanup error", err)
@@ -320,7 +326,7 @@ func TestUnsupportedEndpointStopsBeforeCreate(t *testing.T) {
 			}}
 			_, err := measure.Repeat(t.Context(), client, measure.Config{
 				Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second,
-			}, 1, func(int, measure.StartupResult) {})
+			}, 1, measure.Progress{})
 			if err == nil {
 				t.Fatal("Repeat() error = nil, want an error")
 			}
@@ -385,7 +391,7 @@ func TestEndpointIsPinned(t *testing.T) {
 
 				report, err := measure.Repeat(t.Context(), client, measure.Config{
 					Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second,
-				}, 2, func(int, measure.StartupResult) {})
+				}, 2, measure.Progress{})
 				if len(report.Single) != tt.wantRuns {
 					t.Errorf("completed runs = %d, want %d (error: %v)", len(report.Single), tt.wantRuns, err)
 				}
@@ -699,15 +705,15 @@ func TestStartupRemovesContainerCreatedLate(t *testing.T) {
 				}}
 
 				start := time.Now()
-				_, err := measure.Startup(t.Context(), client, measure.Config{
+				_, err := startup(t.Context(), client, measure.Config{
 					Image: "api:local", Port: 8080, Path: "/ready", MaxWait: time.Second,
 				})
 				if err == nil {
-					t.Error("Startup() error = nil, want an error")
+					t.Error("startup() error = nil, want an error")
 				}
 				var cleanupErr *measure.CleanupError
 				if errors.As(err, &cleanupErr) {
-					t.Errorf("Startup() error = %v, want no cleanup error", err)
+					t.Errorf("startup() error = %v, want no cleanup error", err)
 				}
 				if removed := len(daemon.removed) == 1; removed != tt.wantRemoved {
 					t.Errorf("removed = %q, want removed %v", daemon.removed, tt.wantRemoved)

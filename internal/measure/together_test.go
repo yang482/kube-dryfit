@@ -104,7 +104,10 @@ func (g *groupRuntime) index(id string) int {
 	return index
 }
 
-func (g *groupRuntime) Check(context.Context, Config) (Target, error) { return Target{}, nil }
+func (g *groupRuntime) Check(context.Context, Config) (Target, error) {
+	g.record("check", 0)
+	return Target{}, nil
+}
 
 func (g *groupRuntime) Create(_ context.Context, spec Spec) (string, error) {
 	g.mu.Lock()
@@ -296,9 +299,9 @@ func TestStartupIgnoresExitAfterReady(t *testing.T) {
 	cfg := testConfig(10 * time.Second)
 	cfg.KeepFailed = true
 
-	result, err := Startup(t.Context(), runtime, cfg)
+	result, err := startup(t.Context(), runtime, cfg)
 	if err != nil || result.Outcome != Ready || result.ExitedAfterReady || result.KeptID != "" {
-		t.Errorf("Startup() = %+v, %v, want ready", result, err)
+		t.Errorf("startup() = %+v, %v, want ready", result, err)
 	}
 	if kept, removed := runtime.numbers("preserve"), runtime.numbers("remove"); len(kept) != 0 || len(removed) != 1 {
 		t.Errorf("preserved = %v, removed = %v, want only removed", kept, removed)

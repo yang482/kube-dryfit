@@ -4,7 +4,7 @@
 
 kube-dryfit is an offline CLI, currently under development, that runs your app before deployment to gather evidence for choosing Kubernetes settings. Its first goal is to measure how long a single-container HTTP app takes to become ready, then suggest a `startupProbe` configuration and show how it was calculated.
 
-**The project is at an early stage, and the first prototype takes repeated HTTP readiness measurements and recommends a `startupProbe` configuration as YAML.** Comparing concurrent startups is planned.
+**The project is at an early stage, and the first prototype takes repeated HTTP readiness measurements and recommends a `startupProbe` configuration as YAML.** It can also compare how the app behaves when several containers start together.
 
 ## Run it from source
 
@@ -26,6 +26,7 @@ Each run measures the time to readiness in a new container. The output shows ind
 | `--network` | Docker default network | Existing bridge network; `host`, `none`, and `--internal` networks are not supported |
 | `--env-file` | None | Environment variable file for testing; its contents are never printed |
 | `--runs` | `3` | Number of runs, from 1 to 100 |
+| `--concurrency` | `1` | Containers to start together, from 1 to 10; with 2 or more, measures `--runs` single runs, then `--runs` runs started together, and bases the recommendation on the slower condition |
 | `--max-wait` | `120s` | Maximum time to wait for the app to become ready in each run |
 | `--keep-failed` | Off | Stop measuring at the first run where the app does not become ready and keep that container stopped; it can contain environment variables and logs |
 | `--lang` | `en` | Language for results and guidance: `en` or `ko` |
@@ -40,7 +41,7 @@ The time an app takes to start accepting requests depends on its CPU limit, the 
 
 1. Run a locally available image through the Docker CLI. Images are never pulled during measurement.
 2. Measure the time from container start to the first successful HTTP response several times, under the CPU and memory limits you specify.
-3. Show the conditions, individual results, and reasoning. The YAML also carries a warning that the result is based on a single instance.
+3. Show the conditions, individual results, and reasoning. The YAML also states how many concurrent starts were verified.
 4. If the app does not become ready or the results vary too much, explain why and withhold the YAML.
 
 Simply starting an app can change data. Use test databases and message queues when measuring.

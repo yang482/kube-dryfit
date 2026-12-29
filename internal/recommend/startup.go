@@ -117,8 +117,8 @@ func Startup(report measure.Report) (StartupProbe, []Hold) {
 	}
 
 	slowest, basis, concurrency := spreadOf(report.Single).Slowest, SingleSlowest, 1
-	if report.Concurrency > 1 {
-		concurrency = report.Concurrency
+	if report.Compares() {
+		concurrency = report.Config.Concurrency
 		switch together := spreadOf(report.Concurrent).Slowest; {
 		case together > slowest:
 			slowest, basis = together, ConcurrentSlowest
@@ -151,7 +151,7 @@ func holdsOf(report measure.Report) []Hold {
 	var concurrent map[Reason]bool
 	// 단독 측정에 문제가 있어 동시 측정을 시작하지 않았으면 원인인 단독의 사유만 알린다.
 	skipped := len(report.Concurrent) == 0 && len(single) > 0
-	if report.Concurrency > 1 && !skipped {
+	if report.Compares() && !skipped {
 		concurrent = reasonsIn(report.Concurrent)
 	}
 
@@ -171,7 +171,7 @@ func holdsOf(report measure.Report) []Hold {
 			add(reason, 1, report.Single)
 		}
 		if concurrent[reason] {
-			add(reason, report.Concurrency, report.Concurrent)
+			add(reason, report.Config.Concurrency, report.Concurrent)
 		}
 	}
 	return holds

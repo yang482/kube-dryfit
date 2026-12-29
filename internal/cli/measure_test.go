@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,7 +25,7 @@ func TestParseArgs(t *testing.T) {
 		return append(append([]string{}, valid...), extra...)
 	}
 	want := options{
-		config: measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait},
+		config: measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait, Concurrency: 1},
 		runs:   3, language: output.English,
 	}
 	withPath := func(path string) options {
@@ -49,6 +51,8 @@ func TestParseArgs(t *testing.T) {
 	keepFailed.config.KeepFailed = true
 	korean := want
 	korean.language = output.Korean
+	concurrent := want
+	concurrent.config.Concurrency = 4
 	oneRun := want
 	oneRun.runs = 1
 
@@ -80,6 +84,10 @@ func TestParseArgs(t *testing.T) {
 		{name: "negative runs", args: with("--runs", "-1"), wantErr: true},
 		{name: "too many runs", args: with("--runs", "101"), wantErr: true},
 		{name: "fractional runs", args: with("--runs", "1.5"), wantErr: true},
+		{name: "concurrency", args: with("--concurrency", "4"), want: concurrent},
+		{name: "explicit single", args: with("--concurrency", "1"), want: want},
+		{name: "zero concurrency", args: with("--concurrency", "0"), wantErr: true},
+		{name: "too much concurrency", args: with("--concurrency", "11"), wantErr: true},
 		{name: "no command", wantErr: true},
 		{name: "unknown command", args: []string{"apply"}, wantErr: true},
 		{name: "unknown option", args: with("--unknown"), wantErr: true},
@@ -199,6 +207,54 @@ func (f *fakeRuntime) Remove(context.Context, measure.Run, bool) error {
 }
 
 func (f *fakeRuntime) Preserve(context.Context, measure.Run) (string, error) { return "kept-id", nil }
+
+// gatedRuntime은 만든 컨테이너가 모두 시작한 뒤에야 준비됐다고 응답해, 시작이 항상 겹치게 한다.
+type gatedRuntime struct {
+	*fakeRuntime
+	// failInspect는 상태 조회가 실패할 컨테이너의 ID다.
+	failInspect string
+
+	mu      sync.Mutex
+	started *sync.Cond
+	waiting map[string]bool // 만들었지만 아직 처음 조회하지 않은 컨테이너
+}
+
+func newGatedRuntime(t *testing.T) *gatedRuntime {
+	t.Helper()
+	g := &gatedRuntime{waiting: map[string]bool{}}
+	g.started = sync.NewCond(&g.mu)
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		for len(g.waiting) > 0 {
+			g.started.Wait()
+		}
+	}))
+	t.Cleanup(server.Close)
+	g.fakeRuntime = &fakeRuntime{address: strings.TrimPrefix(server.URL, "http://")}
+	return g
+}
+
+func (g *gatedRuntime) Create(ctx context.Context, spec measure.Spec) (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_, err := g.fakeRuntime.Create(ctx, spec)
+	id := strconv.Itoa(g.created)
+	g.waiting[id] = true
+	return id, err
+}
+
+func (g *gatedRuntime) Inspect(ctx context.Context, id string, port int) (measure.State, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state, err := g.fakeRuntime.Inspect(ctx, id, port)
+	delete(g.waiting, id)
+	g.started.Broadcast()
+	if id == g.failInspect {
+		err = errors.New("inspect failed")
+	}
+	return state, err
+}
 
 func measureArgs(extra ...string) []string {
 	return append([]string{"measure", "--image", "api:local", "--port", "8080", "--path", "/ready", "--cpu", "none", "--memory", "none"}, extra...)
@@ -376,10 +432,10 @@ func TestPrintRecommendationHoldsOnConcurrentFailure(t *testing.T) {
 	single := measure.Round{Results: []measure.StartupResult{ready}}
 	four := measure.Round{Results: []measure.StartupResult{ready, ready, ready, ready}}
 	report := measure.Report{
-		Config: measure.Config{Limits: measure.Limits{
+		Config: measure.Config{Concurrency: 4, Limits: measure.Limits{
 			MilliCPU: measure.Limit{Specified: true}, MemoryBytes: measure.Limit{Specified: true},
 		}},
-		Single: measure.Rounds{single, single, single}, Concurrency: 4, Concurrent: measure.Rounds{four, four, four},
+		Single: measure.Rounds{single, single, single}, Concurrent: measure.Rounds{four, four, four},
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -395,6 +451,68 @@ func TestPrintRecommendationHoldsOnConcurrentFailure(t *testing.T) {
 	if got := stdout.String(); strings.Count(got, "  - ") != 1 || !strings.Contains(got, "within the maximum wait") ||
 		strings.Contains(got, "startupProbe:") || strings.Contains(got, "failureThreshold") {
 		t.Errorf("stdout = %q, want only the timeout reason without yaml", got)
+	}
+}
+
+// 입력한 수만큼 실제로 함께 시작하고 모두 기록하는지 CLI부터 확인한다.
+func TestRunComparesRequestedConcurrency(t *testing.T) {
+	const runs, count = 3, 4
+	yaml := map[string]string{}
+	for language, comment := range map[string]string{
+		"en": "# Measured single and 4 concurrent starts; other counts not verified\n",
+		"ko": "# 단독 및 4개 동시 시작 측정, 그 외 동시 수 미검증\n",
+	} {
+		runtime := newGatedRuntime(t)
+		var stdout, stderr bytes.Buffer
+		if got := Run(t.Context(), measureArgs("--concurrency", "4", "--lang", language), runtime, &stdout, &stderr); got != exitOK {
+			t.Fatalf("%s: Run() = %d, want %d\n%s%s", language, got, exitOK, stdout.String(), stderr.String())
+		}
+		if want := runs + runs*count; runtime.created != want {
+			t.Errorf("%s: created = %d, want %d", language, runtime.created, want)
+		}
+		if language == "en" {
+			if got := strings.Count(stdout.String(), "4 of 4 ready"); got != runs || !strings.Contains(stdout.String(), "(samples: 12)") {
+				t.Errorf("stdout = %q, want %d concurrent rounds with 12 samples", stdout.String(), runs)
+			}
+		}
+		_, fields, found := strings.Cut(stdout.String(), comment)
+		if !found {
+			t.Errorf("%s: stdout = %q, want %q", language, stdout.String(), comment)
+		}
+		_, yaml[language], _ = strings.Cut(fields, "\n") // 측정값이 들어가는 두 번째 주석은 뺀다.
+	}
+	if yaml["en"] != yaml["ko"] || !strings.HasPrefix(yaml["en"], "startupProbe:\n") {
+		t.Errorf("yaml = %q and %q, want equal settings", yaml["en"], yaml["ko"])
+	}
+}
+
+// 동시 회차 도중 도구 오류가 나면 끝난 회차까지만 보여주고 추천하지 않는다.
+func TestRunReportsErrorDuringConcurrentRound(t *testing.T) {
+	runtime := newGatedRuntime(t)
+	runtime.failInspect = "6" // 단독 3개 다음 동시 회차의 세 번째
+	var stdout, stderr bytes.Buffer
+	if got := Run(t.Context(), measureArgs("--concurrency", "4"), runtime, &stdout, &stderr); got != exitError {
+		t.Errorf("Run() = %d, want %d", got, exitError)
+	}
+	if !strings.Contains(stdout.String(), "[single] runs: 3 requested, 3 completed, 3 ready") ||
+		!strings.Contains(stdout.String(), "[4 concurrent] runs: 3 requested, 0 completed") ||
+		strings.Contains(stdout.String(), "[4 concurrent] run 1/3") || strings.Contains(stdout.String(), "startupProbe") {
+		t.Errorf("stdout = %q, want only finished runs without yaml", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "4 concurrent, run 1: container 3: inspect container: inspect failed") {
+		t.Errorf("stderr = %q, want the failed container", stderr.String())
+	}
+}
+
+// 추천에 필요한 횟수보다 적게 재도 비교 결과는 보여준다.
+func TestRunComparesWithoutRecommendation(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	runtime := newGatedRuntime(t)
+	if got := Run(t.Context(), measureArgs("--runs", "1", "--concurrency", "2"), runtime, &stdout, &stderr); got != exitNotReady {
+		t.Errorf("Run() = %d, want %d", got, exitNotReady)
+	}
+	if runtime.created != 3 || !strings.Contains(stdout.String(), "times the single median") || strings.Contains(stdout.String(), "failureThreshold") {
+		t.Errorf("created = %d, stdout = %q, want a comparison without yaml", runtime.created, stdout.String())
 	}
 }
 

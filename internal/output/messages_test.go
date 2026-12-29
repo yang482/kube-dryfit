@@ -1,8 +1,10 @@
 package output
 
 import (
+	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/yang482/kube-dryfit/internal/recommend"
@@ -10,7 +12,21 @@ import (
 
 var placeholder = regexp.MustCompile(`\{\w+\}`)
 
-var verb = regexp.MustCompile(`%(\[\d+\])?(\.\d+)?[a-z]`)
+var verb = regexp.MustCompile(`%(?:\[(\d+)\])?((?:\.\d+)?[a-z])`)
+
+// verbs는 인자 번호마다 쓰는 형식을 모은다. 어순이 달라도 같은 인자를 쓰는지 비교할 수 있다.
+func verbs(text string) map[int]string {
+	found := map[int]string{}
+	next := 1
+	for _, match := range verb.FindAllStringSubmatch(text, -1) {
+		if match[1] != "" {
+			next, _ = strconv.Atoi(match[1])
+		}
+		found[next] = match[2]
+		next++
+	}
+	return found
+}
 
 func TestCatalogsMatch(t *testing.T) {
 	english := catalogs[English]
@@ -23,8 +39,8 @@ func TestCatalogsMatch(t *testing.T) {
 			if text == "" {
 				t.Errorf("%s message %d is missing", language, k)
 			}
-			if got, want := verb.FindAllString(text, -1), verb.FindAllString(english.text[k], -1); !slices.Equal(got, want) {
-				t.Errorf("%s message %d uses %q, want %q", language, k, got, want)
+			if got, want := verbs(text), verbs(english.text[k]); !maps.Equal(got, want) {
+				t.Errorf("%s message %d uses %v, want %v", language, k, got, want)
 			}
 		}
 

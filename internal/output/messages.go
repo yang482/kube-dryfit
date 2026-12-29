@@ -8,16 +8,29 @@ const (
 	secondsFormat key = iota
 	warnTestData
 	warnKeepFailed
+	warnConcurrent
+	warnNoMemoryLimit
+	warnHostMemory
 	measuring
+	measuringBoth
+	singleLabel
+	concurrentLabel
 	runLine
 	runReady
 	runExited
 	runTimedOut
+	groupReady
+	groupNoneReady
+	containerLine
+	exitedAfterReady
 	lastError
 	lastStatus
+	runPosition
+	containerPosition
 	warnClock
 	warnCPU
 	warnMemory
+	warnStartedApart
 	warnHost
 	imageLine
 	hostLine
@@ -26,16 +39,26 @@ const (
 	envFileLine
 	runsLine
 	excludedLine
+	excludedContainers
+	skippedLine
+	slowdownLine
 	statsLine
 	noSamples
 	notSpecified
 	unknown
 	unlimited
 	singleInstance
+	comparedScope
 	recommendation
 	basisLine
+	basisSingle
+	sourceSingle
+	sourceConcurrent
+	sourceSingleSlower
+	sourceEqual
 	yamlBasis
 	held
+	concurrentTimeout
 	keptContainer
 	interrupted
 	errorLine
@@ -52,41 +75,64 @@ type catalog struct {
 var catalogs = map[Language]catalog{
 	English: {
 		text: map[key]string{
-			secondsFormat:  "%.3fs",
-			warnTestData:   "warning: starting the app can change data; use test databases and message queues only",
-			warnKeepFailed: "warning: a container kept by --keep-failed can contain environment variables and logs",
-			measuring:      "measuring %s (runs %d, max wait %s per run)",
-			runLine:        "run %d/%d: %s",
-			runReady:       "ready after %s (HTTP %d, host elapsed %s)",
-			runExited:      "app exited before becoming ready (exit code %d)",
-			runTimedOut:    "app did not become ready within the maximum wait",
-			lastError:      ", last HTTP error: %v",
-			lastStatus:     ", last HTTP status: %d",
-			warnClock:      "warning: run %d: container and host clocks may differ; not used in statistics",
-			warnCPU:        "warning: run %d: docker settings do not match the requested cpu limit; not used in statistics",
-			warnMemory:     "warning: run %d: docker settings do not match the requested memory limit without swap; not used in statistics",
-			imageLine:      "image: %s (%s, %s)",
-			hostLine:       "environment: %s on %s, CPUs %s, memory %s",
-			limitsLine:     "requested limits: cpu %s, memory %s",
-			networkLine:    "network: %s",
-			envFileLine:    "env file: used",
-			runsLine:       "runs: %d requested, %d completed, %d ready, %d failed",
-			excludedLine:   "ready runs excluded from statistics: %d",
-			statsLine:      "startup time: min %s, median %s, max %s (samples: %d)",
-			noSamples:      "startup time: no usable samples",
-			notSpecified:   "not specified",
-			unknown:        "unknown",
-			warnHost:       "warning: could not read the cpu count and memory of the docker host: %v",
-			unlimited:      "none",
-			singleInstance: "Single-instance measurement; concurrent startup not verified",
-			recommendation: "startupProbe recommendation: %s",
-			basisLine:      "basis: slowest run %[1]s; max(%[1]s x %[2]d, %[3]s) = %[4]s; rounded up to %[5]ds x %[6]d = %[7]ds",
-			yamlBasis:      "CPU %s, memory %s, slowest single-instance run %s",
-			held:           "no startupProbe recommendation:",
-			keptContainer:  "kept stopped container %[1]s\n  view logs: docker logs %[1]s\n  remove:    docker rm -v %[1]s",
-			interrupted:    "interrupted; no measurement container was left behind",
-			errorLine:      "error: %v",
-			checkContainer: "check whether the container remains or is still running:\n  docker ps --all --filter label=%s=%s",
+			secondsFormat:      "%.3fs",
+			warnTestData:       "warning: starting the app can change data; use test databases and message queues only",
+			warnKeepFailed:     "warning: a container kept by --keep-failed can contain environment variables and logs",
+			warnConcurrent:     "warning: up to %d containers connect to the same test services at once",
+			warnNoMemoryLimit:  "warning: without a memory limit, %d containers together can use all memory of the docker host",
+			warnHostMemory:     "warning: memory limits add up to %d x %s, more than the total memory of the docker host (%s); memory currently in use was not checked",
+			measuringBoth:      "measuring %[1]s: %[2]d single runs, then %[2]d runs of %[3]d containers started together (%[4]d containers in total, at most %[3]d at once, max wait %[5]s per container)",
+			singleLabel:        "[single] ",
+			concurrentLabel:    "[%d concurrent] ",
+			groupReady:         "%d of %d ready, %s to %s (start gap %s)",
+			groupNoneReady:     "0 of %d ready (start gap %s)",
+			containerLine:      "  container %d: %s",
+			exitedAfterReady:   "app became ready but was no longer running at the final check (exit code %d)",
+			warnStartedApart:   "warning: %s: a container became ready before the last one had started; not counted as ready",
+			excludedContainers: "ready containers excluded from statistics: %d",
+			skippedLine:        "skipped all %d runs because the app never became ready in the single runs",
+			slowdownLine:       "median with %d started together is %.1f times the single median (ready runs only)",
+			comparedScope:      "Measured single and %d concurrent starts; other counts not verified",
+			basisSingle:        "slowest run %s",
+			sourceSingle:       "slowest single-instance run %s",
+			sourceConcurrent:   "slowest with %d concurrent starts %s",
+			sourceSingleSlower: "slowest single-instance run %[2]s (slower than %[1]d concurrent starts)",
+			sourceEqual:        "slowest %[2]s (same for single and %[1]d concurrent starts)",
+			concurrentTimeout:  "; if this happens only with concurrent starts, measure again with a longer --max-wait",
+			measuring:          "measuring %s (runs %d, max wait %s per run)",
+			runLine:            "run %d/%d: %s",
+			runReady:           "ready after %s (HTTP %d, host elapsed %s)",
+			runExited:          "app exited before becoming ready (exit code %d)",
+			runTimedOut:        "app did not become ready within the maximum wait",
+			lastError:          ", last HTTP error: %v",
+			lastStatus:         ", last HTTP status: %d",
+			runPosition:        "run %d",
+			containerPosition:  "run %d, container %s",
+			warnClock:          "warning: %s: container and host clocks may differ; not used in statistics",
+			warnCPU:            "warning: %s: docker settings do not match the requested cpu limit; not used in statistics",
+			warnMemory:         "warning: %s: docker settings do not match the requested memory limit without swap; not used in statistics",
+			imageLine:          "image: %s (%s, %s)",
+			hostLine:           "environment: %s on %s, CPUs %s, memory %s",
+			limitsLine:         "requested limits: cpu %s, memory %s",
+			networkLine:        "network: %s",
+			envFileLine:        "env file: used",
+			runsLine:           "runs: %d requested, %d completed, %d ready, %d failed",
+			excludedLine:       "ready runs excluded from statistics: %d",
+			statsLine:          "startup time: min %s, median %s, max %s (samples: %d)",
+			noSamples:          "startup time: no usable samples",
+			notSpecified:       "not specified",
+			unknown:            "unknown",
+			warnHost:           "warning: could not read the cpu count and memory of the docker host: %v",
+			unlimited:          "none",
+			singleInstance:     "Single-instance measurement; concurrent startup not verified",
+			recommendation:     "startupProbe recommendation: %s",
+			basisLine:          "basis: %s; max(%s x %d, %s) = %s; rounded up to %ds x %d = %ds",
+			yamlBasis:          "CPU %s, memory %s, %s",
+			held:               "no startupProbe recommendation:",
+			keptContainer:      "kept stopped container %[1]s\n  view logs: docker logs %[1]s\n  remove:    docker rm -v %[1]s",
+			interrupted:        "interrupted; no measurement container was left behind",
+			errorLine:          "error: %v",
+			checkContainer:     "check whether the container remains or is still running:",
 		},
 		reasons: map[recommend.Reason]string{
 			recommend.AppExited:          "the app exited before becoming ready; check the port, path, and dependent services",
@@ -104,41 +150,64 @@ var catalogs = map[Language]catalog{
 	},
 	Korean: {
 		text: map[key]string{
-			secondsFormat:  "%.3f초",
-			warnTestData:   "경고: 앱을 시작하는 것만으로 데이터가 바뀔 수 있습니다. 테스트용 DB와 메시지 큐만 사용하세요",
-			warnKeepFailed: "경고: --keep-failed로 남긴 컨테이너에는 환경 변수와 로그가 남을 수 있습니다",
-			measuring:      "%s 측정 중 (%d회, 회차마다 최대 %s 대기)",
-			runLine:        "%d/%d회: %s",
-			runReady:       "%s 만에 준비됨 (HTTP %d, 호스트 기준 %s)",
-			runExited:      "앱이 준비되기 전에 종료됨 (종료 코드 %d)",
-			runTimedOut:    "앱이 최대 대기 시간 안에 준비되지 않음",
-			lastError:      ", 마지막 HTTP 오류: %v",
-			lastStatus:     ", 마지막 HTTP 상태: %d",
-			warnClock:      "경고: %d회차: 컨테이너와 호스트의 시계가 어긋난 것으로 보여 통계에서 제외합니다",
-			warnCPU:        "경고: %d회차: Docker 설정이 요청한 CPU 제한과 달라 통계에서 제외합니다",
-			warnMemory:     "경고: %d회차: Docker 설정이 요청한 메모리 제한(스왑 없음)과 달라 통계에서 제외합니다",
-			imageLine:      "이미지: %s (%s, %s)",
-			hostLine:       "측정 환경: %s, %s, CPU 수 %s, 메모리 %s",
-			limitsLine:     "요청한 제한: CPU %s, 메모리 %s",
-			networkLine:    "네트워크: %s",
-			envFileLine:    "환경 변수 파일: 사용함",
-			runsLine:       "측정 횟수: 요청 %d회, 완료 %d회, 준비 성공 %d회, 실패 %d회",
-			excludedLine:   "통계에서 제외한 준비 성공 회차: %d회",
-			statsLine:      "준비 시간: 최솟값 %s, 중앙값 %s, 최댓값 %s (표본 %d개)",
-			noSamples:      "준비 시간: 쓸 수 있는 표본 없음",
-			notSpecified:   "지정 안 함",
-			unknown:        "알 수 없음",
-			warnHost:       "경고: Docker가 실행되는 장비의 CPU 수와 메모리를 조회하지 못했습니다: %v",
-			unlimited:      "제한 없음",
-			singleInstance: "단독 실행 기준, 동시 시작 미검증",
-			recommendation: "startupProbe 추천: %s",
-			basisLine:      "계산 근거: 단독 실행 최댓값 %[1]s, max(%[1]s x %[2]d, %[3]s) = %[4]s, 올림하여 %[5]d초 x %[6]d회 = %[7]d초",
-			yamlBasis:      "CPU %s, 메모리 %s, 단독 실행 최댓값 %s",
-			held:           "startupProbe 추천을 보류합니다:",
-			keptContainer:  "중지한 컨테이너를 남겼습니다: %[1]s\n  로그 확인: docker logs %[1]s\n  삭제:      docker rm -v %[1]s",
-			interrupted:    "중단했습니다. 측정용 컨테이너는 남아 있지 않습니다",
-			errorLine:      "오류: %v",
-			checkContainer: "컨테이너가 남아 있거나 실행 중인지 확인하세요:\n  docker ps --all --filter label=%s=%s",
+			secondsFormat:      "%.3f초",
+			warnTestData:       "경고: 앱을 시작하는 것만으로 데이터가 바뀔 수 있습니다. 테스트용 DB와 메시지 큐만 사용하세요",
+			warnKeepFailed:     "경고: --keep-failed로 남긴 컨테이너에는 환경 변수와 로그가 남을 수 있습니다",
+			warnConcurrent:     "경고: 같은 테스트 서비스에 컨테이너 최대 %d개가 함께 접속합니다",
+			warnNoMemoryLimit:  "경고: 메모리 제한이 없어 컨테이너 %d개가 Docker 장비의 메모리를 모두 쓸 수 있습니다",
+			warnHostMemory:     "경고: 메모리 제한의 합(%d개 x %s)이 Docker 장비의 전체 메모리(%s)보다 큽니다. 지금 쓰고 있는 메모리는 확인하지 않았습니다",
+			measuringBoth:      "%[1]s 측정 중: 단독 %[2]d회, 이어서 %[3]d개 동시 %[2]d회 (컨테이너 모두 %[4]d개, 동시에 최대 %[3]d개, 컨테이너마다 최대 %[5]s 대기)",
+			singleLabel:        "[단독] ",
+			concurrentLabel:    "[%d개 동시] ",
+			groupReady:         "%[2]d개 중 %[1]d개 준비됨, %[3]s~%[4]s (시작 간격 %[5]s)",
+			groupNoneReady:     "%d개 중 0개 준비됨 (시작 간격 %s)",
+			containerLine:      "  컨테이너 %d: %s",
+			exitedAfterReady:   "앱이 준비됐지만 마지막 상태 확인 때는 종료돼 있었음 (종료 코드 %d)",
+			warnStartedApart:   "경고: %s: 마지막 컨테이너가 시작하기 전에 먼저 준비된 컨테이너가 있어 성공으로 세지 않습니다",
+			excludedContainers: "통계에서 제외한 준비 성공 컨테이너: %d개",
+			skippedLine:        "단독으로 한 번도 준비되지 않아 %d회를 모두 생략했습니다",
+			slowdownLine:       "%d개를 함께 시작하면 중앙값이 단독의 %.1f배입니다 (준비에 성공한 회차 기준)",
+			comparedScope:      "단독 및 %d개 동시 시작 측정, 그 외 동시 수 미검증",
+			basisSingle:        "단독 실행 최댓값 %s",
+			sourceSingle:       "단독 실행 최댓값 %s",
+			sourceConcurrent:   "%d개 동시 시작 최댓값 %s",
+			sourceSingleSlower: "단독 실행 최댓값 %[2]s (%[1]d개 동시 시작보다 느림)",
+			sourceEqual:        "최댓값 %[2]s (단독과 %[1]d개 동시 시작이 같음)",
+			concurrentTimeout:  ". 동시에 시작할 때만 생기면 --max-wait를 늘려 다시 측정하세요",
+			measuring:          "%s 측정 중 (%d회, 회차마다 최대 %s 대기)",
+			runLine:            "%d/%d회: %s",
+			runReady:           "%s 만에 준비됨 (HTTP %d, 호스트 기준 %s)",
+			runExited:          "앱이 준비되기 전에 종료됨 (종료 코드 %d)",
+			runTimedOut:        "앱이 최대 대기 시간 안에 준비되지 않음",
+			lastError:          ", 마지막 HTTP 오류: %v",
+			lastStatus:         ", 마지막 HTTP 상태: %d",
+			runPosition:        "%d회차",
+			containerPosition:  "%d회차 컨테이너 %s",
+			warnClock:          "경고: %s: 컨테이너와 호스트의 시계가 어긋난 것으로 보여 통계에서 제외합니다",
+			warnCPU:            "경고: %s: Docker 설정이 요청한 CPU 제한과 달라 통계에서 제외합니다",
+			warnMemory:         "경고: %s: Docker 설정이 요청한 메모리 제한(스왑 없음)과 달라 통계에서 제외합니다",
+			imageLine:          "이미지: %s (%s, %s)",
+			hostLine:           "측정 환경: %s, %s, CPU 수 %s, 메모리 %s",
+			limitsLine:         "요청한 제한: CPU %s, 메모리 %s",
+			networkLine:        "네트워크: %s",
+			envFileLine:        "환경 변수 파일: 사용함",
+			runsLine:           "측정 횟수: 요청 %d회, 완료 %d회, 준비 성공 %d회, 실패 %d회",
+			excludedLine:       "통계에서 제외한 준비 성공 회차: %d회",
+			statsLine:          "준비 시간: 최솟값 %s, 중앙값 %s, 최댓값 %s (표본 %d개)",
+			noSamples:          "준비 시간: 쓸 수 있는 표본 없음",
+			notSpecified:       "지정 안 함",
+			unknown:            "알 수 없음",
+			warnHost:           "경고: Docker가 실행되는 장비의 CPU 수와 메모리를 조회하지 못했습니다: %v",
+			unlimited:          "제한 없음",
+			singleInstance:     "단독 실행 기준, 동시 시작 미검증",
+			recommendation:     "startupProbe 추천: %s",
+			basisLine:          "계산 근거: %s, max(%s x %d, %s) = %s, 올림하여 %d초 x %d회 = %d초",
+			yamlBasis:          "CPU %s, 메모리 %s, %s",
+			held:               "startupProbe 추천을 보류합니다:",
+			keptContainer:      "중지한 컨테이너를 남겼습니다: %[1]s\n  로그 확인: docker logs %[1]s\n  삭제:      docker rm -v %[1]s",
+			interrupted:        "중단했습니다. 측정용 컨테이너는 남아 있지 않습니다",
+			errorLine:          "오류: %v",
+			checkContainer:     "컨테이너가 남아 있거나 실행 중인지 확인하세요:",
 		},
 		reasons: map[recommend.Reason]string{
 			recommend.AppExited:          "앱이 준비되기 전에 종료됐습니다. 포트, 경로, 의존 서비스를 점검하세요",

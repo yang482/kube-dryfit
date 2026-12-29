@@ -156,8 +156,8 @@ func TestHeldOutput(t *testing.T) {
 		}
 		holds = append(holds, hold)
 	}
-	english := render(t, English, func(c *Console) { c.Held(holds) })
-	korean := render(t, Korean, func(c *Console) { c.Held(holds) })
+	english := render(t, English, func(c *Console) { c.Held(measure.Config{}, holds) })
+	korean := render(t, Korean, func(c *Console) { c.Held(measure.Config{}, holds) })
 
 	number := regexp.MustCompile(`\d+`)
 	englishLines, koreanLines := strings.Split(english, "\n"), strings.Split(korean, "\n")
@@ -251,7 +251,7 @@ func TestRunOutput(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
-			New(&stdout, &stderr, English).Run(1, 3, tt.result)
+			New(&stdout, &stderr, English).Round(measure.Config{}, 1, 3, measure.Round{Results: []measure.StartupResult{tt.result}})
 			if stdout.String() != tt.want {
 				t.Errorf("stdout = %q, want %q", stdout.String(), tt.want)
 			}
@@ -279,5 +279,279 @@ func TestErrorSuggestsCheckingContainer(t *testing.T) {
 		if stdout.Len() != 0 {
 			t.Errorf("%s: stdout = %q, want empty", language, stdout.String())
 		}
+	}
+}
+
+// comparison은 단독과 4개 동시 측정을 3회씩 마친 기록이다. 동시 회차마다 마지막 값이 slowest다.
+func comparison(slowest time.Duration) measure.Report {
+	report := reportOf(ready(7300*time.Millisecond), ready(7330*time.Millisecond), ready(8170*time.Millisecond))
+	report.Config.Concurrency = 4
+	for range 3 {
+		report.Concurrent = append(report.Concurrent, groupOf(
+			ready(slowest-300*time.Millisecond), ready(slowest-200*time.Millisecond), ready(slowest-100*time.Millisecond), ready(slowest)))
+	}
+	return report
+}
+
+// groupOf는 0.05초 간격으로 차례로 시작한 회차를 만든다.
+func groupOf(results ...measure.StartupResult) measure.Round {
+	started := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range results {
+		results[i].StartedAt = started.Add(time.Duration(i) * 50 * time.Millisecond)
+	}
+	return measure.Round{Results: results}
+}
+
+func TestComparisonOutput(t *testing.T) {
+	const fields = `startupProbe:
+  httpGet:
+    path: /ready
+    port: 8080
+  periodSeconds: 5
+  timeoutSeconds: 1
+  failureThreshold: 7
+`
+	tests := []struct {
+		name     string
+		language Language
+		slowest  time.Duration
+		want     string
+		wantTail string
+	}{
+		{
+			name: "concurrent is slower", language: English, slowest: 15300 * time.Millisecond,
+			want: `[single] runs: 3 requested, 3 completed, 3 ready, 0 failed
+[single] startup time: min 7.300s, median 7.330s, max 8.170s (samples: 3)
+[4 concurrent] runs: 3 requested, 3 completed, 3 ready, 0 failed
+[4 concurrent] startup time: min 15.000s, median 15.150s, max 15.300s (samples: 12)
+median with 4 started together is 2.1 times the single median (ready runs only)
+
+startupProbe recommendation: Measured single and 4 concurrent starts; other counts not verified
+basis: slowest with 4 concurrent starts 15.300s; max(15.300s x 2, 30.000s) = 30.600s; rounded up to 5s x 7 = 35s
+
+# Measured single and 4 concurrent starts; other counts not verified
+# CPU 500m, memory 768Mi, slowest with 4 concurrent starts 15.300s
+` + fields,
+		},
+		{
+			name: "concurrent is slower in Korean", language: Korean, slowest: 15300 * time.Millisecond,
+			want: `[단독] 측정 횟수: 요청 3회, 완료 3회, 준비 성공 3회, 실패 0회
+[단독] 준비 시간: 최솟값 7.300초, 중앙값 7.330초, 최댓값 8.170초 (표본 3개)
+[4개 동시] 측정 횟수: 요청 3회, 완료 3회, 준비 성공 3회, 실패 0회
+[4개 동시] 준비 시간: 최솟값 15.000초, 중앙값 15.150초, 최댓값 15.300초 (표본 12개)
+4개를 함께 시작하면 중앙값이 단독의 2.1배입니다 (준비에 성공한 회차 기준)
+
+startupProbe 추천: 단독 및 4개 동시 시작 측정, 그 외 동시 수 미검증
+계산 근거: 4개 동시 시작 최댓값 15.300초, max(15.300초 x 2, 30.000초) = 30.600초, 올림하여 5초 x 7회 = 35초
+
+# 단독 및 4개 동시 시작 측정, 그 외 동시 수 미검증
+# CPU 500m, 메모리 768Mi, 4개 동시 시작 최댓값 15.300초
+` + fields,
+		},
+		{name: "single is slower", language: English, slowest: 8 * time.Second, wantTail: "# CPU 500m, memory 768Mi, slowest single-instance run 8.170s (slower than 4 concurrent starts)\n"},
+		{name: "single is slower in Korean", language: Korean, slowest: 8 * time.Second, wantTail: "# CPU 500m, 메모리 768Mi, 단독 실행 최댓값 8.170초 (4개 동시 시작보다 느림)\n"},
+		{name: "equal", language: English, slowest: 8170 * time.Millisecond, wantTail: "# CPU 500m, memory 768Mi, slowest 8.170s (same for single and 4 concurrent starts)\n"},
+		{name: "equal in Korean", language: Korean, slowest: 8170 * time.Millisecond, wantTail: "# CPU 500m, 메모리 768Mi, 최댓값 8.170초 (단독과 4개 동시 시작이 같음)\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report := comparison(tt.slowest)
+			probe, holds := recommend.Startup(report)
+			if len(holds) != 0 {
+				t.Fatalf("recommend.Startup() holds = %+v", holds)
+			}
+			got := render(t, tt.language, func(c *Console) {
+				c.Summary(report)
+				c.Recommendation(report.Config, probe)
+			})
+			if tt.want != "" && !strings.HasSuffix(got, tt.want) {
+				t.Errorf("output =\n%s\nwant to end with\n%s", got, tt.want)
+			}
+			if !strings.Contains(got, tt.wantTail) {
+				t.Errorf("output =\n%s\nwant %q", got, tt.wantTail)
+			}
+		})
+	}
+}
+
+func TestComparisonSkipped(t *testing.T) {
+	timedOut := measure.StartupResult{Outcome: measure.TimedOut}
+	report := reportOf(timedOut, timedOut, timedOut)
+	report.Config.Concurrency = 4
+	for language, want := range map[Language]string{
+		English: "[4 concurrent] skipped all 3 runs because the app never became ready in the single runs\n",
+		Korean:  "[4개 동시] 단독으로 한 번도 준비되지 않아 3회를 모두 생략했습니다\n",
+	} {
+		if got := render(t, language, func(c *Console) { c.Summary(report) }); !strings.HasSuffix(got, want) {
+			t.Errorf("%s: Summary() =\n%s\nwant to end with %q", language, got, want)
+		}
+	}
+}
+
+func TestRoundOutput(t *testing.T) {
+	cfg := measure.Config{Concurrency: 4}
+	exitedLater, suspect := ready(2*time.Second), ready(3*time.Second)
+	exitedLater.ExitedAfterReady, exitedLater.ExitCode = true, 137
+	suspect.ReadyAfter = 10 * time.Second
+	timedOut := measure.StartupResult{Outcome: measure.TimedOut, LastStatus: 503}
+	exited := measure.StartupResult{Outcome: measure.Exited, ExitCode: 1}
+
+	tests := []struct {
+		name       string
+		round      measure.Round
+		want       string
+		wantStderr string
+	}{
+		{name: "single", round: measure.Round{Results: []measure.StartupResult{ready(time.Second)}}, want: "[single] run 2/3: ready after 1.000s (HTTP 200, host elapsed 1.100s)\n"},
+		{
+			name: "all ready", round: groupOf(ready(2*time.Second), ready(time.Second), ready(3*time.Second), ready(2*time.Second)),
+			want: "[4 concurrent] run 2/3: 4 of 4 ready, 1.000s to 3.000s (start gap 0.150s)\n",
+		},
+		{
+			name: "mixed", round: groupOf(ready(2*time.Second), timedOut, exitedLater, exited),
+			want: "[4 concurrent] run 2/3: 2 of 4 ready, 2.000s to 2.000s (start gap 0.150s)\n" +
+				"  container 2: app did not become ready within the maximum wait, last HTTP status: 503\n" +
+				"  container 3: app became ready but was no longer running at the final check (exit code 137)\n" +
+				"  container 4: app exited before becoming ready (exit code 1)\n",
+		},
+		{
+			name: "none ready", round: groupOf(exited, exited, exited, exited),
+			want: "[4 concurrent] run 2/3: 0 of 4 ready (start gap 0.150s)\n" +
+				"  container 1: app exited before becoming ready (exit code 1)\n" +
+				"  container 2: app exited before becoming ready (exit code 1)\n" +
+				"  container 3: app exited before becoming ready (exit code 1)\n" +
+				"  container 4: app exited before becoming ready (exit code 1)\n",
+		},
+		{
+			name: "started apart", round: groupOf(ready(100*time.Millisecond), ready(time.Second), ready(time.Second), ready(time.Second)),
+			want:       "[4 concurrent] run 2/3: 4 of 4 ready, 0.100s to 1.000s (start gap 0.150s)\n",
+			wantStderr: "[4 concurrent] warning: run 2: a container became ready before the last one had started; not counted as ready\n",
+		},
+		{
+			// 같은 원인이면 컨테이너 번호를 묶어 한 번만 알린다.
+			name: "clock suspect", round: groupOf(suspect, suspect, ready(time.Second), ready(time.Second)),
+			want:       "[4 concurrent] run 2/3: 4 of 4 ready, 1.000s to 10.000s (start gap 0.150s)\n",
+			wantStderr: "[4 concurrent] warning: run 2, container 1, 2: container and host clocks may differ; not used in statistics\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			New(&stdout, &stderr, English).Round(cfg, 2, 3, tt.round)
+			if stdout.String() != tt.want || stderr.String() != tt.wantStderr {
+				t.Errorf("stdout =\n%s\nstderr =\n%s\nwant\n%s\nand\n%s", stdout.String(), stderr.String(), tt.want, tt.wantStderr)
+			}
+		})
+	}
+}
+
+// 일부 컨테이너만 통계에서 빠지면 어느 것인지 알리고 나머지는 그대로 쓴다.
+func TestExcludedContainerIsNamed(t *testing.T) {
+	wrongCPU := ready(2 * time.Second)
+	wrongCPU.CPUUnconfirmed = true
+	round := groupOf(ready(time.Second), wrongCPU, ready(time.Second), ready(time.Second))
+	report := reportOf(ready(time.Second))
+	report.Config.Concurrency, report.Concurrent = 4, measure.Rounds{round}
+
+	for language, want := range map[Language][]string{
+		English: {"[4 concurrent] warning: run 1, container 2: docker settings do not match the requested cpu limit; not used in statistics\n", "excluded from statistics: 1\n", "(samples: 3)"},
+		Korean:  {"[4개 동시] 경고: 1회차 컨테이너 2: Docker 설정이 요청한 CPU 제한과 달라 통계에서 제외합니다\n", "준비 성공 컨테이너: 1개\n", "(표본 3개)"},
+	} {
+		var stdout, stderr bytes.Buffer
+		console := New(&stdout, &stderr, language)
+		console.Round(report.Config, 1, 1, round)
+		console.Summary(report)
+		if stderr.String() != want[0] || !strings.Contains(stdout.String(), want[1]) || !strings.Contains(stdout.String(), want[2]) {
+			t.Errorf("%s: stdout =\n%s\nstderr = %q, want %q", language, stdout.String(), stderr.String(), want)
+		}
+	}
+}
+
+// 시작이 겹치지 않은 회차만 있으면 통계는 보여주되 동시 시작의 배수로 표시하지 않는다.
+func TestSummaryOmitsRatioWithoutOverlap(t *testing.T) {
+	apart := groupOf(ready(100*time.Millisecond), ready(100*time.Millisecond), ready(100*time.Millisecond), ready(100*time.Millisecond))
+	report := reportOf(ready(time.Second), ready(time.Second), ready(time.Second))
+	report.Config.Concurrency, report.Concurrent = 4, measure.Rounds{apart, apart, apart}
+	got := render(t, English, func(c *Console) { c.Summary(report) })
+	if !strings.Contains(got, "[4 concurrent] runs: 3 requested, 3 completed, 0 ready, 3 failed") || !strings.Contains(got, "(samples: 12)") || strings.Contains(got, "times the single") {
+		t.Errorf("Summary() =\n%s\nwant statistics without a ratio", got)
+	}
+}
+
+func TestHeldOutputShowsCondition(t *testing.T) {
+	holds := []recommend.Hold{
+		{Reason: recommend.AppTimedOut, Concurrency: 1}, {Reason: recommend.AppTimedOut, Concurrency: 4}, {Reason: recommend.CPUNotSpecified},
+	}
+	got := render(t, English, func(c *Console) { c.Held(measure.Config{Concurrency: 4}, holds) })
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 4 || !strings.HasPrefix(lines[1], "  - [single] ") || strings.Contains(lines[1], "--max-wait") ||
+		!strings.HasPrefix(lines[2], "  - [4 concurrent] ") || !strings.Contains(lines[2], "longer --max-wait") ||
+		!strings.HasPrefix(lines[3], "  - the cpu condition") {
+		t.Errorf("Held() =\n%s\nwant a condition on each measured reason", got)
+	}
+}
+
+func TestConcurrencyWarnings(t *testing.T) {
+	limit := func(value int64) measure.Limits {
+		return measure.Limits{MemoryBytes: measure.Limit{Specified: true, Value: value}}
+	}
+	tests := []struct {
+		name        string
+		concurrency int
+		limits      measure.Limits
+		hostMemory  int64
+		hostErr     error
+		want        []string
+		wantNot     []string
+	}{
+		{name: "single only", concurrency: 1, limits: limit(8 << 30), hostMemory: 4 << 30, want: []string{"measuring api:local (runs 3,"}, wantNot: []string{"concurrent", "memory limit"}},
+		{
+			name: "fits exactly", concurrency: 4, limits: limit(1 << 30), hostMemory: 4 << 30,
+			want: []string{"up to 4 containers", "15 containers in total, at most 4 at once"}, wantNot: []string{"memory limit"},
+		},
+		{name: "one byte short", concurrency: 4, limits: limit(1 << 30), hostMemory: 4<<30 - 1, want: []string{"4 x 1Gi", "was not checked"}},
+		{name: "sum overflows", concurrency: 10, limits: limit(1 << 62), hostMemory: 8 << 30, want: []string{"memory limits add up"}},
+		{name: "no limit", concurrency: 4, limits: limit(0), hostMemory: 4 << 30, want: []string{"without a memory limit, 4 containers"}, wantNot: []string{"add up"}},
+		{name: "unknown host", concurrency: 4, limits: limit(1 << 40), hostErr: errors.New("info failed"), wantNot: []string{"add up"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := measure.Config{Image: "api:local", Concurrency: tt.concurrency, Limits: tt.limits}
+			var stdout, stderr bytes.Buffer
+			console := New(&stdout, &stderr, English)
+			console.Start(cfg, 3)
+			console.Checked(cfg, measure.Target{HostMemory: tt.hostMemory, HostError: tt.hostErr})
+			for _, want := range tt.want {
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr = %q, want %q", stderr.String(), want)
+				}
+			}
+			for _, unwanted := range tt.wantNot {
+				if strings.Contains(stderr.String(), unwanted) {
+					t.Errorf("stderr = %q, want no %q", stderr.String(), unwanted)
+				}
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+		})
+	}
+}
+
+func TestErrorListsEveryContainerToCheck(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	New(&stdout, &stderr, English).Error(errors.Join(
+		&measure.CleanupError{Container: "a", RunID: "run-a", Err: errors.New("failed")},
+		&measure.CleanupError{Container: "b", RunID: "run-b", Err: errors.New("failed")},
+	))
+	const want = `check whether the container remains or is still running:
+  docker ps --all --filter label=io.kube-dryfit.run-id=run-a
+  docker ps --all --filter label=io.kube-dryfit.run-id=run-b
+`
+	if !strings.HasSuffix(stderr.String(), want) {
+		t.Errorf("stderr = %q, want to end with %q", stderr.String(), want)
 	}
 }

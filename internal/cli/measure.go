@@ -28,10 +28,12 @@ const (
 	defaultRuns    = 3
 	maxRuns        = 100
 	defaultMaxWait = 120 * time.Second
+	// maxConcurrency는 장비의 자원을 지나치게 쓰지 않도록 둔 초기 정책이며 안전을 보장하는 값은 아니다.
+	maxConcurrency = 10
 
 	usage = "usage: kube-dryfit measure --image IMAGE --port PORT --path PATH\n" +
 		"       [--cpu LIMIT|none] [--memory LIMIT|none] [--network NAME] [--env-file FILE]\n" +
-		"       [--runs N] [--max-wait DURATION] [--keep-failed] [--lang en|ko]"
+		"       [--runs N] [--concurrency N] [--max-wait DURATION] [--keep-failed] [--lang en|ko]"
 )
 
 type options struct {
@@ -59,11 +61,14 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 	// 결과를 쓸 수 없으면 정리한 뒤 남은 회차를 측정하지 않는다.
 	repeatCtx, stopRepeat := context.WithCancel(ctx)
 	defer stopRepeat()
-	report, err := measure.Repeat(repeatCtx, runtime, opts.config, opts.runs, func(number int, result measure.StartupResult) {
-		console.Run(number, opts.runs, result)
-		if console.OutputError() != nil {
-			stopRepeat()
-		}
+	report, err := measure.Repeat(repeatCtx, runtime, opts.config, opts.runs, measure.Progress{
+		Checked: func(target measure.Target) { console.Checked(opts.config, target) },
+		Round: func(number int, round measure.Round) {
+			console.Round(opts.config, number, opts.runs, round)
+			if console.OutputError() != nil {
+				stopRepeat()
+			}
+		},
 	})
 	if console.OutputError() != nil && err == context.Canceled {
 		err = nil // 출력 실패로 직접 멈춘 것이므로 아래에서 출력 오류로 알린다.
@@ -98,7 +103,7 @@ func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, st
 func printRecommendation(console *output.Console, report measure.Report) int {
 	probe, holds := recommend.Startup(report)
 	if len(holds) > 0 {
-		console.Held(holds)
+		console.Held(report.Config, holds)
 		return exitNotReady
 	}
 	console.Recommendation(report.Config, probe)
@@ -158,6 +163,7 @@ func parseArgs(args []string) (options, error) {
 		return checkEnvFile(value)
 	})
 	flags.IntVar(&opts.runs, "runs", defaultRuns, "")
+	flags.IntVar(&cfg.Concurrency, "concurrency", 1, "")
 	flags.Func("lang", "", func(value string) (err error) {
 		opts.language, err = output.ParseLanguage(value)
 		return err
@@ -187,6 +193,8 @@ func parseArgs(args []string) (options, error) {
 		return options{}, errors.New("--path must not contain #; use %23 if it is part of the path")
 	case opts.runs < 1 || opts.runs > maxRuns:
 		return options{}, fmt.Errorf("--runs must be between 1 and %d", maxRuns)
+	case cfg.Concurrency < 1 || cfg.Concurrency > maxConcurrency:
+		return options{}, fmt.Errorf("--concurrency must be between 1 and %d", maxConcurrency)
 	case cfg.MaxWait <= 0:
 		return options{}, errors.New("--max-wait must be positive")
 	}

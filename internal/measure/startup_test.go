@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+// startup은 컨테이너 하나로 한 회차를 측정한다.
+func startup(ctx context.Context, runtime Runtime, cfg Config) (StartupResult, error) {
+	round, err := Together(ctx, runtime, cfg, 1)
+	return round.Results[0], err
+}
+
 // fakeRuntime은 컨테이너 대신 테스트 서버의 주소를 돌려준다.
 type fakeRuntime struct {
 	checkErr   error
@@ -127,12 +133,12 @@ func TestStartupReadyAfterRetry(t *testing.T) {
 		}
 	})}
 
-	result, err := Startup(t.Context(), runtime, testConfig(10*time.Second))
+	result, err := startup(t.Context(), runtime, testConfig(10*time.Second))
 	if err != nil {
-		t.Fatalf("Startup() error = %v", err)
+		t.Fatalf("startup() error = %v", err)
 	}
 	if result.Outcome != Ready || result.LastStatus != http.StatusOK || result.LastError != nil {
-		t.Errorf("Startup() = %+v, want ready with status 200", result)
+		t.Errorf("startup() = %+v, want ready with status 200", result)
 	}
 	if result.ReadyAfter < 2*retryInterval || result.HostElapsed < result.ReadyAfter {
 		t.Errorf("ready after %v, host elapsed %v", result.ReadyAfter, result.HostElapsed)
@@ -151,12 +157,12 @@ func TestStartupDoesNotFollowRedirect(t *testing.T) {
 		http.Redirect(w, r, "/login", http.StatusFound)
 	})}
 
-	result, err := Startup(t.Context(), runtime, testConfig(10*time.Second))
+	result, err := startup(t.Context(), runtime, testConfig(10*time.Second))
 	if err != nil {
-		t.Fatalf("Startup() error = %v", err)
+		t.Fatalf("startup() error = %v", err)
 	}
 	if result.Outcome != Ready || result.LastStatus != http.StatusFound {
-		t.Errorf("Startup() = %+v, want ready with status 302", result)
+		t.Errorf("startup() = %+v, want ready with status 302", result)
 	}
 }
 
@@ -165,12 +171,12 @@ func TestStartupTimesOut(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})}
 
-	result, err := Startup(t.Context(), runtime, testConfig(500*time.Millisecond))
+	result, err := startup(t.Context(), runtime, testConfig(500*time.Millisecond))
 	if err != nil {
-		t.Fatalf("Startup() error = %v", err)
+		t.Fatalf("startup() error = %v", err)
 	}
 	if result.Outcome != TimedOut || result.LastStatus != http.StatusServiceUnavailable {
-		t.Errorf("Startup() = %+v, want timeout with status 503", result)
+		t.Errorf("startup() = %+v, want timeout with status 503", result)
 	}
 	runtime.assertRemoved(t)
 }
@@ -182,12 +188,12 @@ func TestStartupTimesOutDuringSlowInspect(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})}
 
-	result, err := Startup(t.Context(), runtime, testConfig(maxWait))
+	result, err := startup(t.Context(), runtime, testConfig(maxWait))
 	if err != nil {
-		t.Fatalf("Startup() error = %v", err)
+		t.Fatalf("startup() error = %v", err)
 	}
 	if result.Outcome != TimedOut {
-		t.Errorf("Startup() = %+v, want timeout", result)
+		t.Errorf("startup() = %+v, want timeout", result)
 	}
 	runtime.assertRemoved(t)
 }
@@ -210,24 +216,24 @@ func TestStartupExitedWhileProbing(t *testing.T) {
 		}
 	}}
 
-	result, err := Startup(t.Context(), runtime, testConfig(10*time.Second))
+	result, err := startup(t.Context(), runtime, testConfig(10*time.Second))
 	if err != nil {
-		t.Fatalf("Startup() error = %v", err)
+		t.Fatalf("startup() error = %v", err)
 	}
 	if result.Outcome != Exited || result.ExitCode != 7 {
-		t.Errorf("Startup() = %+v, want exit code 7", result)
+		t.Errorf("startup() = %+v, want exit code 7", result)
 	}
 	runtime.assertRemoved(t)
 }
 
 func TestStartupExitedBeforeInspect(t *testing.T) {
 	runtime := &fakeRuntime{state: State{ExitCode: 1}}
-	result, err := Startup(t.Context(), runtime, testConfig(time.Second))
+	result, err := startup(t.Context(), runtime, testConfig(time.Second))
 	if err != nil {
-		t.Fatalf("Startup() error = %v", err)
+		t.Fatalf("startup() error = %v", err)
 	}
 	if result.Outcome != Exited || result.ExitCode != 1 {
-		t.Errorf("Startup() = %+v, want exit code 1", result)
+		t.Errorf("startup() = %+v, want exit code 1", result)
 	}
 	runtime.assertRemoved(t)
 }
@@ -240,12 +246,12 @@ func TestStartupInterrupted(t *testing.T) {
 		cancel()
 	})}
 
-	result, err := Startup(ctx, runtime, testConfig(10*time.Second))
+	result, err := startup(ctx, runtime, testConfig(10*time.Second))
 	if !errors.Is(err, context.Canceled) {
-		t.Errorf("Startup() error = %v, want %v", err, context.Canceled)
+		t.Errorf("startup() error = %v, want %v", err, context.Canceled)
 	}
 	if result.Outcome != "" {
-		t.Errorf("Startup() outcome = %q, want none", result.Outcome)
+		t.Errorf("startup() outcome = %q, want none", result.Outcome)
 	}
 	runtime.assertRemoved(t)
 }
@@ -277,9 +283,9 @@ func TestStartupRuntimeErrors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Startup(t.Context(), tt.runtime, testConfig(10*time.Second))
+			_, err := startup(t.Context(), tt.runtime, testConfig(10*time.Second))
 			if !errors.Is(err, tt.wantErr) {
-				t.Errorf("Startup() error = %v, want %v", err, tt.wantErr)
+				t.Errorf("startup() error = %v, want %v", err, tt.wantErr)
 			}
 			tt.runtime.assertRemoved(t)
 			if tt.runtime.uncertain != tt.wantUncertain {
@@ -334,9 +340,9 @@ func TestStartupKeepFailed(t *testing.T) {
 			cfg := testConfig(300 * time.Millisecond)
 			cfg.KeepFailed = true
 
-			result, err := Startup(ctx, tt.runtime, cfg)
+			result, err := startup(ctx, tt.runtime, cfg)
 			if result.Outcome != tt.wantOutcome || (result.KeptID == "kept-id") != tt.wantKept {
-				t.Errorf("Startup() = %+v, want outcome %q, kept %v", result, tt.wantOutcome, tt.wantKept)
+				t.Errorf("startup() = %+v, want outcome %q, kept %v", result, tt.wantOutcome, tt.wantKept)
 			}
 			if got := len(tt.runtime.preserved) == 1; got != tt.wantPreserved {
 				t.Errorf("preserved runs = %v, want preserved %v", tt.runtime.preserved, tt.wantPreserved)
@@ -348,7 +354,7 @@ func TestStartupKeepFailed(t *testing.T) {
 			}
 			var cleanupErr *CleanupError
 			if got := errors.As(err, &cleanupErr); got != tt.wantCleanup {
-				t.Errorf("Startup() error = %v, want cleanup error %v", err, tt.wantCleanup)
+				t.Errorf("startup() error = %v, want cleanup error %v", err, tt.wantCleanup)
 			}
 		})
 	}
@@ -359,12 +365,12 @@ func TestStartupReportsUnconfirmedLimits(t *testing.T) {
 	cfg.Limits = Limits{MilliCPU: Limit{Specified: true, Value: 500}, MemoryBytes: Limit{Specified: true, Value: 1 << 30}}
 	runtime := &fakeRuntime{state: State{ExitCode: 1, Limits: AppliedLimits{NanoCPU: 500_000_000}}}
 
-	result, err := Startup(t.Context(), runtime, cfg)
+	result, err := startup(t.Context(), runtime, cfg)
 	if err != nil {
-		t.Fatalf("Startup() error = %v", err)
+		t.Fatalf("startup() error = %v", err)
 	}
 	if result.CPUUnconfirmed || !result.MemoryUnconfirmed {
-		t.Errorf("Startup() = %+v, want only memory unconfirmed", result)
+		t.Errorf("startup() = %+v, want only memory unconfirmed", result)
 	}
 	if runtime.limits != cfg.Limits {
 		t.Errorf("created limits = %+v, want %+v", runtime.limits, cfg.Limits)
@@ -373,8 +379,8 @@ func TestStartupReportsUnconfirmedLimits(t *testing.T) {
 
 func TestStartupUnpublishedPort(t *testing.T) {
 	runtime := &fakeRuntime{state: State{Running: true}}
-	if _, err := Startup(t.Context(), runtime, testConfig(time.Second)); err == nil {
-		t.Error("Startup() error = nil, want an error")
+	if _, err := startup(t.Context(), runtime, testConfig(time.Second)); err == nil {
+		t.Error("startup() error = nil, want an error")
 	}
 	runtime.assertRemoved(t)
 }
@@ -384,16 +390,16 @@ func TestStartupJoinsCleanupError(t *testing.T) {
 	errRemove := errors.New("remove failed")
 	runtime := &fakeRuntime{startErr: errStart, removeErr: errRemove}
 
-	_, err := Startup(t.Context(), runtime, testConfig(time.Second))
+	_, err := startup(t.Context(), runtime, testConfig(time.Second))
 	var cleanupErr *CleanupError
 	if !errors.As(err, &cleanupErr) {
-		t.Fatalf("Startup() error = %v, want CleanupError", err)
+		t.Fatalf("startup() error = %v, want CleanupError", err)
 	}
 	if cleanupErr.Container != runtime.created.Name {
 		t.Errorf("cleanup container = %q, want %q", cleanupErr.Container, runtime.created.Name)
 	}
 	if !errors.Is(err, errStart) || !errors.Is(err, errRemove) {
-		t.Errorf("Startup() error = %v, want both causes", err)
+		t.Errorf("startup() error = %v, want both causes", err)
 	}
 }
 

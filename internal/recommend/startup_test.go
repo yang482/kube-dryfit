@@ -183,7 +183,7 @@ func concurrentReport(single []float64, rounds ...measure.Round) measure.Report 
 		runs = append(runs, ready(time.Duration(value*1000)*time.Millisecond))
 	}
 	report := reportOf(runs...)
-	report.Concurrency, report.Concurrent = 4, rounds
+	report.Config.Concurrency, report.Concurrent = 4, rounds
 	return report
 }
 
