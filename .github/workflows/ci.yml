@@ -58,6 +58,25 @@ jobs:
           "$bin" measure --image sample --port 8080 --path //ready || code=$?
           [ "$code" -eq 2 ] || { echo "exit code $code, want 2"; exit 1; }
 
+  # 개발에 쓰는 운영체제에서는 Docker가 필요 없는 단위 테스트만 실행한다
+  unit:
+    strategy:
+      fail-fast: false # 한쪽이 실패해도 다른 쪽 결과를 확인한다
+      matrix:
+        os: [macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test
+        run: go test -race ./... ./testdata/sample-app
+
   docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
