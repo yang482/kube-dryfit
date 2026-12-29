@@ -21,6 +21,8 @@ kube-dryfit measure --image api:local --port 8080 --path /ready \
   --cpu 500m --memory 768Mi --runs 3 --max-wait 120s
 ```
 
+`kube-dryfit --version`은 버전과 대상 플랫폼을 한 줄로 출력한다. 버전은 Go가 Git 태그와 커밋에서 정한 값을 그대로 쓴다. 태그가 붙은 커밋이면 `v0.1.0`, 태그가 없는 커밋이면 커밋 시각과 해시가 들어간 값이다. 커밋하지 않은 변경이 있으면 `+dirty`가 붙고, Git 정보 없이 빌드하면 `(devel)`이다.
+
 | 옵션 | 필수 | 규칙 |
 |---|---|---|
 | `--image`, `--port`, `--path` | 예 | 경로의 성공 응답이 앱의 준비 완료를 뜻해야 한다. Kubernetes가 다르게 해석하는 `//`로 시작하는 경로와 `#`은 받지 않는다. `#`이 필요하면 `%23`으로 쓴다 |

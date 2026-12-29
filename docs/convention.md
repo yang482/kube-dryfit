@@ -33,7 +33,9 @@ kube-dryfit/
 │   │   ├── limits.go             # 자원 제한 입력
 │   │   ├── limits_test.go
 │   │   ├── measure.go
-│   │   └── measure_test.go
+│   │   ├── measure_test.go
+│   │   ├── version.go            # 실행 파일의 버전
+│   │   └── version_test.go
 │   ├── docker/
 │   │   ├── docker.go
 │   │   ├── docker_test.go

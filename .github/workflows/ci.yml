@@ -54,6 +54,7 @@ jobs:
           bin="$RUNNER_TEMP/kube-dryfit"
           go build -o "$bin" ./cmd/kube-dryfit
           "$bin" --help
+          "$bin" --version | grep -E '^kube-dryfit \S+ linux/amd64$'
           code=0
           "$bin" measure --image sample --port 8080 --path //ready || code=$?
           [ "$code" -eq 2 ] || { echo "exit code $code, want 2"; exit 1; }

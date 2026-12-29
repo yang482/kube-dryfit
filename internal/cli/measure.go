@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -33,7 +34,8 @@ const (
 
 	usage = "usage: kube-dryfit measure --image IMAGE --port PORT --path PATH\n" +
 		"       [--cpu LIMIT|none] [--memory LIMIT|none] [--network NAME] [--env-file FILE]\n" +
-		"       [--runs N] [--concurrency N] [--max-wait DURATION] [--keep-failed] [--lang en|ko]"
+		"       [--runs N] [--concurrency N] [--max-wait DURATION] [--keep-failed] [--lang en|ko]\n" +
+		"       kube-dryfit --version"
 )
 
 type options struct {
@@ -45,8 +47,13 @@ type options struct {
 // Run은 명령을 실행하고 종료 코드를 반환한다.
 func Run(ctx context.Context, args []string, runtime measure.Runtime, stdout, stderr io.Writer) int {
 	opts, err := parseArgs(args)
-	if errors.Is(err, flag.ErrHelp) {
-		if _, err := fmt.Fprintln(stdout, usage); err != nil {
+	if errors.Is(err, flag.ErrHelp) || errors.Is(err, errVersion) {
+		text := usage
+		if errors.Is(err, errVersion) {
+			info, _ := debug.ReadBuildInfo()
+			text = versionLine(info)
+		}
+		if _, err := fmt.Fprintln(stdout, text); err != nil {
 			return exitError
 		}
 		return exitOK
@@ -135,6 +142,8 @@ func parseArgs(args []string) (options, error) {
 	case "measure":
 	case "help", "-h", "-help", "--help":
 		return options{}, flag.ErrHelp
+	case "version", "-version", "--version":
+		return options{}, errVersion
 	default:
 		return options{}, fmt.Errorf("unknown command %q", args[0])
 	}

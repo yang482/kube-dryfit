@@ -107,7 +107,7 @@ If the measuring machine has more CPUs than the target node, the slowdown from s
 
 ## Options
 
-`--image`, `--port`, and `--path` are required.
+`--image`, `--port`, and `--path` are required. Run `kube-dryfit --version` to check the version of your binary.
 
 Set `--path` to an endpoint that returns a success response only when the app has finished initializing and can handle requests. An endpoint that returns 200 during initialization makes the measured time shorter than it really is. 3xx responses are not followed, and the recommendation is withheld.
 
