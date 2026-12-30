@@ -130,6 +130,14 @@ jobs:
           cat held.txt
           if grep -q '^startupProbe:' held.txt; then echo "held result contains YAML"; exit 1; fi
 
+          # 준비 1초 뒤 종료하는 앱은 단독 성공이 없으므로 동시 측정을 생략한다
+          printf 'SAMPLE_MODE=exit-after-ready\nSAMPLE_EXIT_DELAY=1s\n' > exit-later.env
+          expect 3 ./kube-dryfit "${args[@]}" --concurrency 4 --env-file exit-later.env > exit-later.txt
+          cat exit-later.txt
+          grep -qF 'no longer running at the final check (exit code 1)' exit-later.txt
+          grep -qxF '[4 concurrent] skipped all 3 runs because no single run succeeded' exit-later.txt
+          if grep -q '^startupProbe:' exit-later.txt; then echo "held result contains YAML"; exit 1; fi
+
           expect 1 ./kube-dryfit "${args[@]}" --runs 1 > /dev/full
           expect 130 timeout --preserve-status -s INT 5 ./kube-dryfit "${args[@]}" --env-file unready.env
 

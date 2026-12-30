@@ -22,6 +22,9 @@ const (
 	oomCheckTimeout = 5 * time.Second
 )
 
+// ObserveTime은 모든 결과가 나온 뒤 준비된 앱이 바로 종료되지 않는지 지켜볼 시간이다. 준비 1초 뒤 종료하는 앱을 찾으려고 정한 값이다.
+const ObserveTime = 2 * time.Second
+
 // LabelRunID는 컨테이너에 회차 ID를 남기는 라벨이다.
 const LabelRunID = "io.kube-dryfit.run-id"
 
@@ -104,6 +107,9 @@ type Config struct {
 	KeepFailed bool
 	// MaxWait는 시작 요청이 정상 반환한 뒤부터 센다.
 	MaxWait time.Duration
+	// ObserveAfterReady는 모든 결과가 나온 뒤 준비된 컨테이너의 상태를 다시 조회하기까지 기다릴 시간이다.
+	// 준비 시간과 MaxWait에는 넣지 않는다. 실제 측정에는 ObserveTime을 쓴다.
+	ObserveAfterReady time.Duration
 	// Concurrency가 2 이상이면 단독 측정에 이어 그 수만큼 함께 시작해 잰다.
 	Concurrency int
 }
@@ -130,8 +136,8 @@ type StartupResult struct {
 
 	// ExitCode는 Exited이거나 ExitedAfterReady일 때만 쓴다.
 	ExitCode int
-	// ExitedAfterReady는 준비됐지만 함께 시작한 나머지의 결과가 모두 나온 직후 확인하니 종료돼 있었음을 뜻한다.
-	// Outcome은 Ready다. 컨테이너 하나만 잴 때는 확인하지 않는다.
+	// ExitedAfterReady는 준비됐지만 모든 결과가 나오고 ObserveAfterReady가 지난 뒤 확인하니 종료돼 있었음을 뜻한다.
+	// Outcome은 Ready다.
 	ExitedAfterReady bool
 	// OOMKilled는 메모리 부족으로 종료됐다고 런타임이 기록했음을 뜻한다. ExitCode와 같은 때만 쓴다.
 	OOMKilled bool

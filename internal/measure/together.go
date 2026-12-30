@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -16,8 +17,7 @@ type Round struct {
 	complete bool
 }
 
-// Ready는 회차가 성공했는지 알려준다. 컨테이너가 하나면 첫 정상 응답을 받았을 때 성공이다.
-// 여러 개면 모두 준비되고, 이후 상태를 다시 확인했을 때 종료된 앱이 없어야 성공이다.
+// Ready는 회차가 성공했는지 알려준다. 모두 준비되고, 이후 상태를 다시 확인했을 때 종료된 앱이 없어야 성공이다.
 func (r Round) Ready() bool {
 	for _, result := range r.Results {
 		if result.Outcome != Ready || result.ExitedAfterReady {
@@ -172,11 +172,8 @@ func Together(ctx context.Context, runtime Runtime, cfg Config, count int) (roun
 	if err := observeAll(ctx, runtime, cfg, members, round.Results); err != nil {
 		return round, err
 	}
-	// 하나만 재면 기다릴 나머지가 없으므로 첫 정상 응답으로 측정을 마친다.
-	if count > 1 {
-		if err := checkStillRunning(ctx, runtime, cfg, members, round.Results); err != nil {
-			return round, err
-		}
+	if err := checkStillRunning(ctx, runtime, cfg, members, round.Results); err != nil {
+		return round, err
 	}
 	round.complete = true
 	return round, nil
@@ -193,10 +190,19 @@ func observeAll(ctx context.Context, runtime Runtime, cfg Config, members []*mem
 	})
 }
 
-// checkStillRunning은 준비됐던 컨테이너가 아직 실행 중인지 확인한다.
+// checkStillRunning은 cfg.ObserveAfterReady만큼 기다린 뒤 준비됐던 컨테이너가 아직 실행 중인지 확인한다.
+// 컨테이너는 자동으로 재시작하지 않으므로 그 사이에 종료됐으면 한 번의 조회로 알 수 있다.
 // 런타임과 도구의 시계가 다를 수 있으므로 종료 시각을 비교하지 않는다.
 // 마지막 결과와 확인 사이에 종료된 앱도 실패로 보아 추천을 보류하는 쪽을 택한다.
 func checkStillRunning(ctx context.Context, runtime Runtime, cfg Config, members []*member, results []StartupResult) error {
+	if !slices.ContainsFunc(results, func(r StartupResult) bool { return r.Outcome == Ready }) {
+		return nil
+	}
+	select {
+	case <-time.After(cfg.ObserveAfterReady):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	return forEach(ctx, len(members), func(ctx context.Context, i int) error {
 		if results[i].Outcome != Ready {
 			return nil

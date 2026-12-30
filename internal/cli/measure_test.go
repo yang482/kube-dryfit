@@ -25,7 +25,7 @@ func TestParseArgs(t *testing.T) {
 		return append(append([]string{}, valid...), extra...)
 	}
 	want := options{
-		config: measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait, Concurrency: 1},
+		config: measure.Config{Image: "api:local", Port: 8080, Path: "/ready", MaxWait: defaultMaxWait, ObserveAfterReady: observeTime, Concurrency: 1},
 		runs:   3, language: output.English,
 	}
 	withPath := func(path string) options {
@@ -129,6 +129,21 @@ func TestParseArgsHelp(t *testing.T) {
 	}
 }
 
+// productObserveTime은 줄이기 전의 값이다.
+var productObserveTime = observeTime
+
+// 가짜 앱을 회차마다 2초씩 지켜보지 않게 한다.
+func TestMain(m *testing.M) {
+	observeTime = time.Millisecond
+	m.Run()
+}
+
+func TestObserveTime(t *testing.T) {
+	if productObserveTime != 2*time.Second {
+		t.Errorf("observe time = %v, want 2s", productObserveTime)
+	}
+}
+
 func TestRunUsage(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -216,6 +231,8 @@ type gatedRuntime struct {
 	*fakeRuntime
 	// failInspect는 상태 조회가 실패할 컨테이너의 ID다.
 	failInspect string
+	// exitsLater가 참인 컨테이너는 준비된 뒤 상태를 다시 조회할 때 종료돼 있다.
+	exitsLater func(number int) bool
 
 	mu      sync.Mutex
 	started *sync.Cond
@@ -252,6 +269,10 @@ func (g *gatedRuntime) Inspect(ctx context.Context, id string, port int) (measur
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	state, err := g.fakeRuntime.Inspect(ctx, id, port)
+	number, _ := strconv.Atoi(id)
+	if !g.waiting[id] && g.exitsLater != nil && g.exitsLater(number) {
+		state.Running = false
+	}
 	delete(g.waiting, id)
 	g.started.Broadcast()
 	if id == g.failInspect {
@@ -497,6 +518,34 @@ func TestRunComparesRequestedConcurrency(t *testing.T) {
 	}
 	if yaml["en"] != yaml["ko"] || !strings.HasPrefix(yaml["en"], "startupProbe:\n") {
 		t.Errorf("yaml = %q and %q, want equal settings", yaml["en"], yaml["ko"])
+	}
+}
+
+// 준비된 뒤 종료되면 단독에서도 성공으로 세지 않는다.
+func TestRunHoldsAfterExitAfterReady(t *testing.T) {
+	tests := []struct {
+		name        string
+		exitsLater  func(number int) bool
+		wantCreated int
+		want        string
+	}{
+		{name: "single", exitsLater: func(int) bool { return true }, wantCreated: 3, want: "[2 concurrent] skipped all 3 runs because no single run succeeded\n"},
+		{name: "only when concurrent", exitsLater: func(number int) bool { return number > 3 }, wantCreated: 9, want: "[2 concurrent] runs: 3 requested, 3 completed, 0 ready, 3 failed\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runtime := newGatedRuntime(t)
+			runtime.exitsLater = tt.exitsLater
+			var stdout, stderr bytes.Buffer
+			if got := Run(t.Context(), measureArgs("--concurrency", "2"), runtime, &stdout, &stderr); got != exitNotReady {
+				t.Errorf("Run() = %d, want %d", got, exitNotReady)
+			}
+			if runtime.created != tt.wantCreated || !strings.Contains(stdout.String(), tt.want) ||
+				!strings.Contains(stdout.String(), "no longer running at the final check (exit code 1)") ||
+				!strings.Contains(stdout.String(), heldText) || strings.Contains(stdout.String(), "failureThreshold") {
+				t.Errorf("created = %d, stdout =\n%s\nwant %d created, %q, and reasons without yaml", runtime.created, stdout.String(), tt.wantCreated, tt.want)
+			}
+		})
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -290,23 +291,95 @@ func TestTogetherReportsExitAfterReady(t *testing.T) {
 	}
 }
 
-// 하나만 잴 때는 첫 정상 응답으로 끝나므로 그 뒤에 종료돼도 준비된 것으로 기록하고 남기지 않는다.
-func TestStartupIgnoresExitAfterReady(t *testing.T) {
-	exit := make(chan struct{})
-	runtime := newGroup(t, fakeApp{exit: exit})
+// 하나만 잴 때도 준비된 뒤 종료되면 실패로 기록하고, 요청하면 남긴다.
+func TestStartupReportsExitAfterReady(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		exit := make(chan struct{})
+		runtime := newGroup(t, fakeApp{exit: exit})
+		runtime.onEvent = func(event string) {
+			if event == "waited 1" {
+				close(exit)
+			}
+		}
+		cfg := testConfig(10 * time.Second)
+		cfg.KeepFailed = keep
+
+		result, err := startup(t.Context(), runtime, cfg)
+		if err != nil || result.Outcome != Ready || !result.ExitedAfterReady || result.ExitCode != 100 {
+			t.Errorf("startup() = %+v, %v, want ready and then exit code 100", result, err)
+		}
+		if kept, removed := len(runtime.numbers("preserve")), len(runtime.numbers("remove")); (result.KeptID != "") != keep || (kept == 1) != keep || kept+removed != 1 {
+			t.Errorf("keep %v: kept ID = %q, preserved = %d, removed = %d", keep, result.KeptID, kept, removed)
+		}
+	}
+}
+
+// 관찰은 종료 정보만 더하고, 추천에 쓰는 준비 시간은 바꾸지 않는다.
+func TestCheckStillRunningWaits(t *testing.T) {
+	ready := StartupResult{Outcome: Ready, LastStatus: http.StatusOK, ReadyAfter: 3 * time.Second, HostElapsed: 4 * time.Second}
+	exitedLater := ready
+	exitedLater.ExitedAfterReady, exitedLater.ExitCode, exitedLater.OOMKilled = true, 137, true
+	timedOut := StartupResult{Outcome: TimedOut}
+	running, stopped := State{Running: true}, State{ExitCode: 137, OOMKilled: true}
+	tests := []struct {
+		name         string
+		result, want StartupResult
+		state        State
+		cancelAfter  time.Duration
+		wantElapsed  time.Duration
+		wantErr      error
+		inspections  int
+	}{
+		{name: "still running", result: ready, want: ready, state: running, wantElapsed: ObserveTime, inspections: 1},
+		{name: "exited", result: ready, want: exitedLater, state: stopped, wantElapsed: ObserveTime, inspections: 1},
+		{name: "none ready", result: timedOut, want: timedOut, state: running},
+		{name: "interrupted", result: ready, want: ready, state: stopped, cancelAfter: time.Second, wantElapsed: time.Second, wantErr: context.Canceled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tt.cancelAfter > 0 {
+					time.AfterFunc(tt.cancelAfter, cancel)
+				}
+				runtime := &fakeRuntime{state: tt.state}
+				exited := StartupResult{Outcome: Exited, ExitCode: 1}
+				results := []StartupResult{tt.result, exited}
+				cfg := Config{ObserveAfterReady: ObserveTime}
+				start := time.Now()
+				if err := checkStillRunning(ctx, runtime, cfg, []*member{{id: "1"}, {id: "2"}}, results); !errors.Is(err, tt.wantErr) {
+					t.Errorf("checkStillRunning() error = %v, want %v", err, tt.wantErr)
+				}
+				if elapsed := time.Since(start); elapsed != tt.wantElapsed || runtime.inspections != tt.inspections {
+					t.Errorf("inspected %d times after %v, want %d after %v", runtime.inspections, elapsed, tt.inspections, tt.wantElapsed)
+				}
+				if want := []StartupResult{tt.want, exited}; !slices.Equal(results, want) {
+					t.Errorf("results = %+v, want %+v", results, want)
+				}
+			})
+		})
+	}
+}
+
+// 지켜보는 동안 중단하면 준비된 회차도 끝난 것으로 기록하지 않고 모두 정리한다.
+func TestRepeatInterruptedWhileObserving(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	runtime := newGroup(t, fakeApp{})
 	runtime.onEvent = func(event string) {
 		if event == "waited 1" {
-			close(exit)
+			time.AfterFunc(50*time.Millisecond, cancel)
 		}
 	}
 	cfg := testConfig(10 * time.Second)
-	cfg.KeepFailed = true
+	cfg.KeepFailed, cfg.ObserveAfterReady = true, time.Hour
 
-	result, err := startup(t.Context(), runtime, cfg)
-	if err != nil || result.Outcome != Ready || result.ExitedAfterReady || result.KeptID != "" {
-		t.Errorf("startup() = %+v, %v, want ready", result, err)
+	report, err := Repeat(ctx, runtime, cfg, 1, Progress{})
+	if !errors.Is(err, context.Canceled) || len(report.Single) != 0 {
+		t.Errorf("Repeat() = %+v, %v, want no finished run and %v", report, err, context.Canceled)
 	}
-	if kept, removed := runtime.numbers("preserve"), runtime.numbers("remove"); len(kept) != 0 || len(removed) != 1 {
+	if kept, removed := runtime.numbers("preserve"), runtime.numbers("remove"); len(kept) != 0 || !slices.Equal(removed, []int{1}) {
 		t.Errorf("preserved = %v, removed = %v, want only removed", kept, removed)
 	}
 }

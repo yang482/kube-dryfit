@@ -59,7 +59,7 @@ type Stats struct {
 }
 
 // Repeat은 같은 이미지로 단독 runs회를 차례로 측정하고, cfg.Concurrency가 2 이상이면 이어서 함께 시작해 runs회를 측정한다.
-// 앱이 준비되지 않은 회차가 있어도 계속하지만, 단독으로 한 번도 준비되지 않으면 동시 측정은 생략한다.
+// 앱이 준비되지 않은 회차가 있어도 계속하지만, 단독으로 성공한 회차가 없으면 동시 측정은 생략한다.
 // 런타임 오류나 정리 실패, 중단이 발생하면 그때까지의 기록과 오류를 반환한다.
 // 실패한 컨테이너를 남겼으면 오류 없이 멈춘다.
 func Repeat(ctx context.Context, runtime Runtime, cfg Config, runs int, progress Progress) (Report, error) {

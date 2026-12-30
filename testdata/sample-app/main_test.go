@@ -27,6 +27,12 @@ func TestLoadConfig(t *testing.T) {
 		},
 		{name: "unready", env: map[string]string{envMode: modeUnready}, want: config{mode: modeUnready}},
 		{name: "exit after ready", env: map[string]string{envMode: modeExitAfterReady}, want: config{mode: modeExitAfterReady}},
+		{
+			name: "delayed exit after ready",
+			env:  map[string]string{envMode: modeExitAfterReady, envExitDelay: "1s"},
+			want: config{exitDelay: time.Second, mode: modeExitAfterReady},
+		},
+		{name: "negative exit delay", env: map[string]string{envExitDelay: "-1s"}, wantErr: true},
 		{name: "out of memory", env: map[string]string{envMode: modeOOM}, want: config{mode: modeOOM}},
 		{name: "delay without unit", env: map[string]string{envStartDelay: "3"}, wantErr: true},
 		{name: "negative delay", env: map[string]string{envStartDelay: "-1s"}, wantErr: true},
@@ -161,19 +167,27 @@ func TestServeRespondsAndShutsDown(t *testing.T) {
 	}
 }
 
-// 첫 성공 응답은 끝까지 전달하고 스스로 종료한다.
+// 첫 성공 응답은 끝까지 전달하고, 그 요청부터 지연을 세어 스스로 종료한다.
 func TestServeExitsAfterReady(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	defer listener.Close()
+	const exitDelay = 100 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(t.Context(), config{mode: modeExitAfterReady}, func() (net.Listener, error) { return listener, nil })
+		done <- serve(t.Context(), config{mode: modeExitAfterReady, exitDelay: exitDelay}, func() (net.Listener, error) { return listener, nil })
 	}()
+	// 요청이 없으면 지연보다 오래 지나도 종료하지 않는다.
+	select {
+	case err := <-done:
+		t.Fatalf("serve() = %v before the first request", err)
+	case <-time.After(exitDelay + 50*time.Millisecond):
+	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
+	requested := time.Now()
 	response, err := client.Get("http://" + listener.Addr().String() + "/ready")
 	if err != nil {
 		t.Fatalf("GET /ready: %v", err)
@@ -190,6 +204,9 @@ func TestServeExitsAfterReady(t *testing.T) {
 	case err := <-done:
 		if !errors.Is(err, errExitedAfterReady) {
 			t.Errorf("serve() error = %v, want %v", err, errExitedAfterReady)
+		}
+		if elapsed := time.Since(requested); elapsed < exitDelay {
+			t.Errorf("exited %v after the first request, want at least %v", elapsed, exitDelay)
 		}
 	case <-time.After(2 * shutdownTimeout):
 		t.Fatal("serve() did not exit after becoming ready")

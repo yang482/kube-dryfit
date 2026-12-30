@@ -3,8 +3,9 @@
 //
 //	SAMPLE_START_DELAY  포트를 열거나 종료하기 전에 기다릴 시간. 예: 3s (기본 0s)
 //	SAMPLE_MODE         ready(기본), exit(코드 1로 종료), unready(/ready가 계속 503),
-//	                    exit-after-ready(/ready에 한 번 성공 응답한 뒤 코드 1로 종료),
+//	                    exit-after-ready(/ready에 처음 성공 응답한 뒤 코드 1로 종료),
 //	                    oom(메모리를 256MiB까지 사용. 제한이 더 작으면 강제로 종료된다)
+//	SAMPLE_EXIT_DELAY   exit-after-ready에서 첫 성공 응답부터 종료하기까지 기다릴 시간 (기본 0s)
 package main
 
 import (
@@ -27,6 +28,7 @@ const (
 
 	envStartDelay = "SAMPLE_START_DELAY"
 	envMode       = "SAMPLE_MODE"
+	envExitDelay  = "SAMPLE_EXIT_DELAY"
 
 	modeReady   = "ready"
 	modeExit    = "exit"
@@ -47,6 +49,7 @@ var (
 
 type config struct {
 	startDelay time.Duration
+	exitDelay  time.Duration
 	mode       string
 }
 
@@ -78,15 +81,19 @@ func run() int {
 func loadConfig(getenv func(string) string) (config, error) {
 	cfg := config{mode: modeReady}
 
-	if value := getenv(envStartDelay); value != "" {
+	for name, target := range map[string]*time.Duration{envStartDelay: &cfg.startDelay, envExitDelay: &cfg.exitDelay} {
+		value := getenv(name)
+		if value == "" {
+			continue
+		}
 		delay, err := time.ParseDuration(value)
 		if err != nil {
-			return config{}, fmt.Errorf("parse %s: %w", envStartDelay, err)
+			return config{}, fmt.Errorf("parse %s: %w", name, err)
 		}
 		if delay < 0 {
-			return config{}, fmt.Errorf("%s must not be negative", envStartDelay)
+			return config{}, fmt.Errorf("%s must not be negative", name)
 		}
-		cfg.startDelay = delay
+		*target = delay
 	}
 
 	if value := getenv(envMode); value != "" {
@@ -126,7 +133,7 @@ func serve(ctx context.Context, cfg config, listen func() (net.Listener, error))
 	var once sync.Once
 	onReady := func() {
 		if cfg.mode == modeExitAfterReady {
-			once.Do(func() { close(exit) })
+			once.Do(func() { time.AfterFunc(cfg.exitDelay, func() { close(exit) }) })
 		}
 	}
 	server := &http.Server{

@@ -228,6 +228,8 @@ func TestSummaryWithoutHostInformation(t *testing.T) {
 }
 
 func TestRunOutput(t *testing.T) {
+	exitedLater := ready(1500 * time.Millisecond)
+	exitedLater.ExitedAfterReady, exitedLater.ExitCode, exitedLater.OOMKilled = true, 137, true
 	suspect := ready(-time.Second)
 	suspect.CPUUnconfirmed, suspect.MemoryUnconfirmed = true, true
 	tests := []struct {
@@ -237,6 +239,10 @@ func TestRunOutput(t *testing.T) {
 		wantWarnings int
 	}{
 		{name: "ready", result: ready(1500 * time.Millisecond), want: "run 1/3: ready after 1.500s (HTTP 200, host elapsed 1.600s)\n"},
+		{
+			name: "exited after ready", result: exitedLater,
+			want: "run 1/3: ready after 1.500s (HTTP 200, host elapsed 1.600s), but no longer running at the final check (exit code 137), docker reported an out-of-memory kill\n",
+		},
 		{
 			name:   "exited",
 			result: measure.StartupResult{Outcome: measure.Exited, ExitCode: 7, LastError: errors.New("EOF")},
@@ -498,8 +504,8 @@ func TestComparisonSkipped(t *testing.T) {
 	report := reportOf(timedOut, timedOut, timedOut)
 	report.Config.Concurrency = 4
 	for language, want := range map[Language]string{
-		English: "[4 concurrent] skipped all 3 runs because the app never became ready in the single runs\n",
-		Korean:  "[4개 동시] 단독으로 한 번도 준비되지 않아 3회를 모두 생략했습니다\n",
+		English: "[4 concurrent] skipped all 3 runs because no single run succeeded\n",
+		Korean:  "[4개 동시] 단독으로 성공한 회차가 없어 3회를 모두 생략했습니다\n",
 	} {
 		if got := render(t, language, func(c *Console) { c.Summary(report) }); !strings.HasSuffix(got, want) {
 			t.Errorf("%s: Summary() =\n%s\nwant to end with %q", language, got, want)

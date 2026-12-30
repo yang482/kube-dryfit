@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -393,10 +392,12 @@ func TestIntegrationNetwork(t *testing.T) {
 func TestIntegrationKeepFailed(t *testing.T) {
 	tests := []struct {
 		name, env   string
+		maxWait     time.Duration
 		wantOutcome measure.Outcome
 	}{
-		{name: "exited", env: "SAMPLE_MODE=exit", wantOutcome: measure.Exited},
-		{name: "timed out", env: "SAMPLE_MODE=unready", wantOutcome: measure.TimedOut},
+		{name: "exited", env: "SAMPLE_MODE=exit", maxWait: time.Second, wantOutcome: measure.Exited},
+		{name: "timed out", env: "SAMPLE_MODE=unready", maxWait: time.Second, wantOutcome: measure.TimedOut},
+		{name: "exited after ready", env: "SAMPLE_MODE=exit-after-ready", maxWait: 30 * time.Second, wantOutcome: measure.Ready},
 	}
 
 	for _, tt := range tests {
@@ -412,7 +413,7 @@ func TestIntegrationKeepFailed(t *testing.T) {
 			})
 
 			report, err := measure.Repeat(t.Context(), runtime, measure.Config{
-				Image: image, Port: 8080, Path: "/ready", MaxWait: time.Second, KeepFailed: true,
+				Image: image, Port: 8080, Path: "/ready", MaxWait: tt.maxWait, ObserveAfterReady: measure.ObserveTime, KeepFailed: true,
 			}, 3, measure.Progress{})
 			if err != nil {
 				t.Fatalf("Repeat() error = %v", err)
@@ -644,50 +645,34 @@ func TestIntegrationTogether(t *testing.T) {
 	}
 }
 
-// exitedRuntime은 준비된 컨테이너의 상태를 다시 조회하기 전에 실제로 종료되기를 기다린다.
-type exitedRuntime struct {
-	*groupRecorder
-	mu        sync.Mutex
-	inspected map[string]bool
-}
-
-func (r *exitedRuntime) Inspect(ctx context.Context, id string, port int) (measure.State, error) {
-	r.mu.Lock()
-	again := r.inspected[id]
-	r.inspected[id] = true
-	r.mu.Unlock()
-	if again {
-		if _, err := r.Wait(ctx, id); err != nil {
-			return measure.State{}, err
-		}
-	}
-	return r.groupRecorder.Inspect(ctx, id, port)
-}
-
+// 제품이 기다리는 시간만으로 종료를 찾아야 하므로 테스트에서는 종료를 따로 기다리지 않는다.
 func TestIntegrationExitAfterReady(t *testing.T) {
-	image := buildSample(t, "SAMPLE_MODE=exit-after-ready")
-	ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
-	defer cancel()
-	runtime := &exitedRuntime{groupRecorder: &groupRecorder{Client: New()}, inspected: map[string]bool{}}
-
-	round, err := measure.Together(ctx, runtime, measure.Config{
-		Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second,
-	}, 2)
-	if err != nil {
-		t.Fatalf("Together() error = %v", err)
-	}
-	if round.Ready() {
-		t.Error("Ready() = true, want false")
-	}
-	for i, result := range round.Results {
-		if result.Outcome != measure.Ready || !result.ExitedAfterReady || result.ExitCode != 1 || result.HostElapsed <= 0 {
-			t.Errorf("container %d = %+v, want ready and then exit code 1", i+1, result)
-		}
-	}
-	for _, run := range runtime.runs {
-		output, err := runtime.Client.run(ctx, "", "container", "ls", "--all", "--quiet", "--filter", "label="+labelRunID+"="+run.ID)
-		if err != nil || output != "" {
-			t.Errorf("container %s left = %q, %v", run.Name, output, err)
-		}
+	image := buildSample(t, "SAMPLE_MODE=exit-after-ready SAMPLE_EXIT_DELAY=1s")
+	for _, count := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d containers", count), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
+			defer cancel()
+			runtime := &groupRecorder{Client: New()}
+			round, err := measure.Together(ctx, runtime, measure.Config{
+				Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second, ObserveAfterReady: measure.ObserveTime,
+			}, count)
+			if err != nil {
+				t.Fatalf("Together() error = %v", err)
+			}
+			if round.Ready() {
+				t.Error("Ready() = true, want false")
+			}
+			for i, result := range round.Results {
+				if result.Outcome != measure.Ready || !result.ExitedAfterReady || result.ExitCode != 1 || result.HostElapsed <= 0 {
+					t.Errorf("container %d = %+v, want ready and then exit code 1", i+1, result)
+				}
+			}
+			for _, run := range runtime.runs {
+				output, err := runtime.Client.run(ctx, "", "container", "ls", "--all", "--quiet", "--filter", "label="+labelRunID+"="+run.ID)
+				if err != nil || output != "" {
+					t.Errorf("container %s left = %q, %v", run.Name, output, err)
+				}
+			}
+		})
 	}
 }

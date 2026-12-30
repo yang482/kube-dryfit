@@ -155,7 +155,11 @@ func (c *Console) describe(result measure.StartupResult) string {
 	var text string
 	switch result.Outcome {
 	case measure.Ready:
-		return c.text(runReady, c.seconds(result.ReadyAfter), result.LastStatus, c.seconds(result.HostElapsed))
+		text = c.text(runReady, c.seconds(result.ReadyAfter), result.LastStatus, c.seconds(result.HostElapsed))
+		if result.ExitedAfterReady {
+			text += c.text(runExitedAfterReady, result.ExitCode) + c.oom(result)
+		}
+		return text
 	case measure.Exited:
 		text = c.text(runExited, result.ExitCode) + c.oom(result)
 	default:

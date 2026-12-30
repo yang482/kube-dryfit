@@ -38,6 +38,9 @@ const (
 		"       kube-dryfit --version"
 )
 
+// observeTime은 테스트에서만 줄인다.
+var observeTime = measure.ObserveTime
+
 type options struct {
 	config   measure.Config
 	runs     int
@@ -150,6 +153,7 @@ func parseArgs(args []string) (options, error) {
 
 	opts := options{language: output.English}
 	cfg := &opts.config
+	cfg.ObserveAfterReady = observeTime
 	flags := flag.NewFlagSet("measure", flag.ContinueOnError)
 	flags.SetOutput(io.Discard) // 오류와 사용법은 호출한 쪽에서 한 번만 출력한다.
 	flags.StringVar(&cfg.Image, "image", "", "")
