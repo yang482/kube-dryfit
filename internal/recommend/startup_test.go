@@ -303,12 +303,38 @@ func TestStartupHoldsPerCondition(t *testing.T) {
 			want: []Hold{{Reason: LimitMismatch, Concurrency: 4}},
 		},
 		{
-			// 컨테이너 사이의 편차도 같은 조건의 편차로 본다. 단독과의 차이는 편차가 아니다.
-			name: "spread within a round", report: concurrentReport(single, good, good, together(10, 20, 20, 21)),
+			// 회차마다 가장 느린 값이 비슷하면 컨테이너 사이의 편차로는 보류하지 않는다.
+			name: "spread within rounds", report: concurrentReport(single, together(1, 2, 3, 60), together(1, 2, 59, 60), together(1, 58, 59, 60)),
+		},
+		{
+			name: "spread between rounds", report: concurrentReport(single, good, good, together(10, 10, 10, 10)),
 			want: []Hold{{Reason: LargeSpread, Concurrency: 4, Spread: Spread{Fastest: 10 * second, Slowest: 21 * second}}},
 		},
 		{
-			name: "spread in both", report: concurrentReport([]float64{5, 10, 10}, good, good, together(10, 20, 20, 21)),
+			name: "spread between rounds at both limits", report: concurrentReport(single, together(1, 5), together(1, 10), together(1, 10)),
+			want: []Hold{{Reason: LargeSpread, Concurrency: 4, Spread: Spread{Fastest: 5 * second, Slowest: 10 * second}}},
+		},
+		{name: "difference between rounds below limit", report: concurrentReport(single, together(1, 4.999), together(1, 9.998), together(1, 9.998))},
+		{name: "ratio between rounds below limit", report: concurrentReport(single, together(1, 5.001), together(1, 10.001), together(1, 10.001))},
+		{
+			name: "spread with two rounds", report: concurrentReport(single, together(1, 5), together(1, 10)),
+			want: []Hold{{Reason: TooFewReadyRuns, Concurrency: 4}, {Reason: LargeSpread, Concurrency: 4, Spread: Spread{Fastest: 5 * second, Slowest: 10 * second}}},
+		},
+		{
+			// 실패한 회차에서 얻은 값은 편차 판정에 섞지 않는다.
+			name: "failed round is not compared",
+			report: concurrentReport(single, good, good, good, with(together(1, 1), func(r *measure.StartupResult) {
+				*r = measure.StartupResult{Outcome: measure.TimedOut, StartedAt: started}
+			})),
+			want: []Hold{{Reason: AppTimedOut, Concurrency: 4}},
+		},
+		{
+			name:   "round with an excluded value is not compared",
+			report: concurrentReport(single, good, good, good, with(together(1, 1), func(r *measure.StartupResult) { r.CPUUnconfirmed = true })),
+			want:   []Hold{{Reason: LimitMismatch, Concurrency: 4}},
+		},
+		{
+			name: "spread in both", report: concurrentReport([]float64{5, 10, 10}, good, good, together(10, 10, 10, 10)),
 			want: []Hold{
 				{Reason: LargeSpread, Concurrency: 1, Spread: Spread{Fastest: 5 * second, Slowest: 10 * second}},
 				{Reason: LargeSpread, Concurrency: 4, Spread: Spread{Fastest: 10 * second, Slowest: 21 * second}},
@@ -325,6 +351,98 @@ func TestStartupHoldsPerCondition(t *testing.T) {
 			}
 			if held := probe == (StartupProbe{}); held != (len(tt.want) > 0) {
 				t.Errorf("Startup() = %+v, want a candidate only without holds", probe)
+			}
+		})
+	}
+}
+
+// 시험 기록의 회차별 범위를 그대로 넣어 추천이 어떻게 달라지는지 확인한다.
+func TestStartupWithRecordedRounds(t *testing.T) {
+	tests := []struct {
+		name       string
+		report     measure.Report
+		wantBudget time.Duration
+		wantUneven int
+	}{
+		{
+			name:       "waits for a lock in turn",
+			report:     concurrentReport([]float64{15.333, 15.337, 15.333}, together(15.389, 60.344), together(15.400, 60.391), together(15.401, 60.365)),
+			wantBudget: 125 * second, wantUneven: 3,
+		},
+		{
+			name:       "uses every core",
+			report:     concurrentReport([]float64{16.102, 16.286, 16.102}, together(64.151, 64.389), together(63.950, 64.339), together(63.705, 64.441)),
+			wantBudget: 130 * second,
+		},
+		{
+			name:       "spring boot",
+			report:     concurrentReport([]float64{6.060, 6.115, 6.060}, together(14.782, 15.972), together(15.651, 15.986), together(14.770, 16.229)),
+			wantBudget: 35 * second,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			probe, holds := Startup(tt.report)
+			if len(holds) != 0 || probe.Budget() != tt.wantBudget {
+				t.Errorf("Startup() = %+v, %+v, want a budget of %v", probe, holds, tt.wantBudget)
+			}
+			if got := Uneven(tt.report.Concurrent); got.Compared != 3 || got.Count != tt.wantUneven {
+				t.Errorf("Uneven() = %+v, want %d of 3 rounds", got, tt.wantUneven)
+			}
+		})
+	}
+}
+
+// 성공 횟수는 세 번이지만, 값이 하나 제외된 회차는 편차 비교에서만 빠진다.
+func TestExcludedValueKeepsReadyCount(t *testing.T) {
+	excluded := with(together(1, 1, 1, 1), func(r *measure.StartupResult) { r.CPUUnconfirmed = true })
+	report := concurrentReport([]float64{7, 7, 8}, together(19, 20, 20, 21), together(19, 20, 21, 22), excluded)
+
+	if ready := report.Concurrent.Ready(); ready != 3 {
+		t.Errorf("Ready() = %d, want 3", ready)
+	}
+	if stats, ok := report.Concurrent.Stats(); !ok || stats.Samples != 11 || stats.Min != second {
+		t.Errorf("Stats() = %+v, want 11 samples from every round", stats)
+	}
+	if compared, spread := SlowestSpread(report.Concurrent); compared != 2 || spread != (Spread{21 * second, 22 * second}) {
+		t.Errorf("SlowestSpread() = %d, %+v, want 21s to 22s from two rounds", compared, spread)
+	}
+	if got := Uneven(report.Concurrent); got != (UnevenRounds{Compared: 2}) {
+		t.Errorf("Uneven() = %+v, want none of two rounds", got)
+	}
+	want := []Hold{{Reason: LimitMismatch, Concurrency: 4}}
+	if _, holds := Startup(report); !slices.Equal(holds, want) {
+		t.Errorf("Startup() holds = %+v, want %+v", holds, want)
+	}
+}
+
+func TestUneven(t *testing.T) {
+	even := together(19, 20, 20, 21)
+	timedOut := with(together(1, 60, 60), func(r *measure.StartupResult) {
+		*r = measure.StartupResult{Outcome: measure.TimedOut, StartedAt: started}
+	})
+	excluded := with(together(1, 60), func(r *measure.StartupResult) { r.CPUUnconfirmed = true })
+	tests := []struct {
+		name   string
+		rounds measure.Rounds
+		want   UnevenRounds
+	}{
+		{name: "no rounds"},
+		{name: "even", rounds: measure.Rounds{even, even}, want: UnevenRounds{Compared: 2}},
+		{name: "one round", rounds: measure.Rounds{together(1, 60)}, want: UnevenRounds{Compared: 1, Count: 1, Widest: Spread{second, 60 * second}, Number: 1}},
+		{name: "at both limits", rounds: measure.Rounds{together(5, 10)}, want: UnevenRounds{Compared: 1, Count: 1, Widest: Spread{5 * second, 10 * second}, Number: 1}},
+		{name: "difference below limit", rounds: measure.Rounds{together(4.999, 9.998)}, want: UnevenRounds{Compared: 1}},
+		{name: "ratio below limit", rounds: measure.Rounds{together(5.001, 10.001)}, want: UnevenRounds{Compared: 1}},
+		{
+			// 빠진 회차가 있어도 화면에 표시한 회차 번호를 쓴다.
+			name: "widest of several", rounds: measure.Rounds{timedOut, excluded, together(10, 30), together(10, 40), together(10, 40), even},
+			want: UnevenRounds{Compared: 4, Count: 3, Widest: Spread{10 * second, 40 * second}, Number: 4},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Uneven(tt.rounds); got != tt.want {
+				t.Errorf("Uneven() = %+v, want %+v", got, tt.want)
 			}
 		})
 	}

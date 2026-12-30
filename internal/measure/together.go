@@ -27,6 +27,39 @@ func (r Round) Ready() bool {
 	return len(r.Results) > 0
 }
 
+// Comparable은 가장 느린 값을 다른 회차와 비교할 수 있는지 알려준다. 회차가 성공했고 모든 컨테이너의 값을 통계에 쓸 수 있어야 한다.
+func (r Round) Comparable() bool {
+	for _, result := range r.Results {
+		if !result.usable() {
+			return false
+		}
+	}
+	return r.succeeded()
+}
+
+// succeeded는 회차를 성공으로 셀지 알려준다. 여러 개를 함께 시작했으면 시작이 겹쳤다고 확인돼야 한다.
+func (r Round) succeeded() bool {
+	overlapped, _ := r.Overlapped()
+	return r.Ready() && (len(r.Results) == 1 || overlapped)
+}
+
+// ReadyRange는 준비된 컨테이너의 수와 가장 빠른 준비 시간, 가장 느린 준비 시간이다.
+func (r Round) ReadyRange() (ready int, fastest, slowest time.Duration) {
+	for _, result := range r.Results {
+		if result.Outcome != Ready {
+			continue
+		}
+		if ready == 0 || result.ReadyAfter < fastest {
+			fastest = result.ReadyAfter
+		}
+		if ready == 0 || result.ReadyAfter > slowest {
+			slowest = result.ReadyAfter
+		}
+		ready++
+	}
+	return ready, fastest, slowest
+}
+
 // StartGap은 첫 컨테이너와 마지막 컨테이너의 시작 시각 차이다.
 func (r Round) StartGap() time.Duration {
 	first, last := r.startRange()

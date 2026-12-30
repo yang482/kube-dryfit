@@ -81,6 +81,7 @@ startup time: min 38.000s, median 39.000s, max 39.400s (samples: 3)
 
 startupProbe recommendation: Single-instance measurement; concurrent startup not verified
 basis: slowest run 39.400s; max(39.400s x 2, 30.000s) = 78.800s; rounded up to 5s x 16 = 80s
+note: these runs may have missed an occasional slow start; more --runs make it easier to find
 
 # Single-instance measurement; concurrent startup not verified
 # CPU 500m, memory 768Mi, slowest single-instance run 39.400s
@@ -93,6 +94,7 @@ basis: slowest run 39.400s; max(39.400s x 2, 30.000s) = 78.800s; rounded up to 5
 
 startupProbe 추천: 단독 실행 기준, 동시 시작 미검증
 계산 근거: 단독 실행 최댓값 39.400초, max(39.400초 x 2, 30.000초) = 78.800초, 올림하여 5초 x 16회 = 80초
+참고: 이번 측정에서 드물게 발생하는 느린 시작을 놓쳤을 수 있습니다. --runs를 늘리면 찾을 가능성이 커집니다
 
 # 단독 실행 기준, 동시 시작 미검증
 # CPU 500m, 메모리 768Mi, 단독 실행 최댓값 39.400초
@@ -103,7 +105,7 @@ startupProbe 추천: 단독 실행 기준, 동시 시작 미검증
 		t.Run(string(tt.language), func(t *testing.T) {
 			got := render(t, tt.language, func(c *Console) {
 				c.Summary(report)
-				c.Recommendation(report.Config, probe)
+				c.Recommendation(report.Config, probe, true)
 			})
 			if got != tt.want {
 				t.Errorf("output =\n%s\nwant\n%s", got, tt.want)
@@ -130,7 +132,7 @@ func TestRecommendationBasisAtBoundary(t *testing.T) {
 			probe, _ := recommend.Startup(report)
 			got := render(t, English, func(c *Console) {
 				c.Summary(report)
-				c.Recommendation(report.Config, probe)
+				c.Recommendation(report.Config, probe, true)
 			})
 			if !strings.Contains(got, tt.want) {
 				t.Errorf("output =\n%s\nwant %q", got, tt.want)
@@ -334,10 +336,12 @@ func TestComparisonOutput(t *testing.T) {
 [single] startup time: min 7.300s, median 7.330s, max 8.170s (samples: 3)
 [4 concurrent] runs: 3 requested, 3 completed, 3 ready, 0 failed
 [4 concurrent] startup time: min 15.000s, median 15.150s, max 15.300s (samples: 12)
+[4 concurrent] slowest time per run: 15.300s to 15.300s (3 runs)
 median with 4 started together is 2.1 times the single median (ready runs only)
 
 startupProbe recommendation: Measured single and 4 concurrent starts; other counts not verified
 basis: slowest with 4 concurrent starts 15.300s; max(15.300s x 2, 30.000s) = 30.600s; rounded up to 5s x 7 = 35s
+note: these runs may have missed an occasional slow start; more --runs make it easier to find
 
 # Measured single and 4 concurrent starts; other counts not verified
 # CPU 500m, memory 768Mi, slowest with 4 concurrent starts 15.300s
@@ -349,10 +353,12 @@ basis: slowest with 4 concurrent starts 15.300s; max(15.300s x 2, 30.000s) = 30.
 [단독] 준비 시간: 최솟값 7.300초, 중앙값 7.330초, 최댓값 8.170초 (표본 3개)
 [4개 동시] 측정 횟수: 요청 3회, 완료 3회, 준비 성공 3회, 실패 0회
 [4개 동시] 준비 시간: 최솟값 15.000초, 중앙값 15.150초, 최댓값 15.300초 (표본 12개)
+[4개 동시] 회차별 최댓값: 15.300초~15.300초 (3회)
 4개를 함께 시작하면 중앙값이 단독의 2.1배입니다 (준비에 성공한 회차 기준)
 
 startupProbe 추천: 단독 및 4개 동시 시작 측정, 그 외 동시 수 미검증
 계산 근거: 4개 동시 시작 최댓값 15.300초, max(15.300초 x 2, 30.000초) = 30.600초, 올림하여 5초 x 7회 = 35초
+참고: 이번 측정에서 드물게 발생하는 느린 시작을 놓쳤을 수 있습니다. --runs를 늘리면 찾을 가능성이 커집니다
 
 # 단독 및 4개 동시 시작 측정, 그 외 동시 수 미검증
 # CPU 500m, 메모리 768Mi, 4개 동시 시작 최댓값 15.300초
@@ -373,7 +379,7 @@ startupProbe 추천: 단독 및 4개 동시 시작 측정, 그 외 동시 수 �
 			}
 			got := render(t, tt.language, func(c *Console) {
 				c.Summary(report)
-				c.Recommendation(report.Config, probe)
+				c.Recommendation(report.Config, probe, true)
 			})
 			if tt.want != "" && !strings.HasSuffix(got, tt.want) {
 				t.Errorf("output =\n%s\nwant to end with\n%s", got, tt.want)
@@ -382,6 +388,108 @@ startupProbe 추천: 단독 및 4개 동시 시작 측정, 그 외 동시 수 �
 				t.Errorf("output =\n%s\nwant %q", got, tt.wantTail)
 			}
 		})
+	}
+}
+
+func TestRoundSpreadOutput(t *testing.T) {
+	seconds := func(value float64) measure.StartupResult { return ready(time.Duration(value*1000) * time.Millisecond) }
+	first, second := groupOf(seconds(15.389), seconds(60.344)), groupOf(seconds(15.4), seconds(60.391))
+	failed := groupOf(seconds(1), measure.StartupResult{Outcome: measure.TimedOut})
+	tests := []struct {
+		name   string
+		rounds measure.Rounds
+		want   map[Language]string
+	}{
+		{name: "none compared", rounds: measure.Rounds{failed}, want: map[Language]string{English: "", Korean: ""}},
+		{name: "one compared", rounds: measure.Rounds{failed, first}, want: map[Language]string{
+			English: `[2 concurrent] slowest time per run: 60.344s (1 run)
+[2 concurrent] warning: containers started together became ready at very different times in 1 of 1 runs (run 2: 15.389s to 60.344s)
+    startup can take longer when more start together; measure with the number you expect to start together
+`,
+			Korean: `[2개 동시] 회차별 최댓값: 60.344초 (1회)
+[2개 동시] 경고: 1회 중 1회에서 함께 시작한 컨테이너의 준비 시간이 크게 달랐습니다 (2회차 15.389초~60.344초)
+    함께 시작하는 수가 늘면 더 오래 걸릴 수 있습니다. 배포할 때 함께 시작할 수로 측정하세요
+`,
+		}},
+		{name: "several compared", rounds: measure.Rounds{first, second, groupOf(seconds(60), seconds(60))}, want: map[Language]string{
+			English: `[2 concurrent] slowest time per run: 60.000s to 60.391s (3 runs)
+[2 concurrent] warning: containers started together became ready at very different times in 2 of 3 runs (run 2: 15.400s to 60.391s)
+    startup can take longer when more start together; measure with the number you expect to start together
+`,
+			Korean: `[2개 동시] 회차별 최댓값: 60.000초~60.391초 (3회)
+[2개 동시] 경고: 3회 중 2회에서 함께 시작한 컨테이너의 준비 시간이 크게 달랐습니다 (2회차 15.400초~60.391초)
+    함께 시작하는 수가 늘면 더 오래 걸릴 수 있습니다. 배포할 때 함께 시작할 수로 측정하세요
+`,
+		}},
+	}
+	for _, tt := range tests {
+		for language, want := range tt.want {
+			t.Run(tt.name+"/"+string(language), func(t *testing.T) {
+				got := render(t, language, func(c *Console) { c.roundSpread(c.text(concurrentLabel, 2), tt.rounds) })
+				if got != want {
+					t.Errorf("roundSpread() =\n%s\nwant\n%s", got, want)
+				}
+			})
+		}
+	}
+}
+
+// 추천을 보류하더라도 결과를 저장한 파일에 경고가 남도록 stdout에 쓴다. render가 stderr가 비어 있는지 확인한다.
+func TestHeldOutputKeepsUnevenWarning(t *testing.T) {
+	report := reportOf(ready(6*time.Second), ready(6*time.Second), ready(6*time.Second))
+	report.Config.Concurrency = 2
+	report.Concurrent = measure.Rounds{
+		groupOf(ready(6*time.Second), measure.StartupResult{Outcome: measure.TimedOut}),
+		groupOf(ready(6*time.Second), ready(24*time.Second)),
+		groupOf(ready(23*time.Second), ready(24*time.Second)),
+	}
+	_, holds := recommend.Startup(report)
+	for language, want := range map[Language]struct{ warning, held string }{
+		English: {"very different times in 1 of 2 runs (run 2: 6.000s to 24.000s)", "no startupProbe recommendation:"},
+		Korean:  {"경고: 2회 중 1회에서 함께 시작한 컨테이너의 준비 시간이 크게 달랐습니다 (2회차 6.000초~24.000초)", "startupProbe 추천을 보류합니다:"},
+	} {
+		got := render(t, language, func(c *Console) {
+			c.Summary(report)
+			c.Held(report.Config, holds)
+		})
+		if strings.Count(got, want.warning) != 1 || !strings.Contains(got, want.held) || strings.Contains(got, "failureThreshold") {
+			t.Errorf("%s: output =\n%s\nwant %q once and reasons without yaml", language, got, want.warning)
+		}
+	}
+}
+
+func TestHeldOutputNamesComparedTimes(t *testing.T) {
+	spread := recommend.Spread{Fastest: 5 * time.Second, Slowest: 12 * time.Second}
+	holds := []recommend.Hold{
+		{Reason: recommend.LargeSpread, Concurrency: 1, Spread: spread}, {Reason: recommend.LargeSpread, Concurrency: 4, Spread: spread},
+	}
+	for language, wants := range map[Language][]string{
+		English: {"  - [single] startup times vary too much: 5.000s to 12.000s\n", "  - [4 concurrent] the slowest times of each run vary too much: 5.000s to 12.000s\n"},
+		Korean:  {"  - [단독] 준비 시간의 편차가 큽니다: 5.000초~12.000초\n", "  - [4개 동시] 회차별 최댓값의 편차가 큽니다: 5.000초~12.000초\n"},
+	} {
+		got := render(t, language, func(c *Console) { c.Held(measure.Config{Concurrency: 4}, holds) })
+		for _, want := range wants {
+			if !strings.Contains(got, want) {
+				t.Errorf("%s: Held() =\n%s\nwant %q", language, got, want)
+			}
+		}
+	}
+}
+
+// 더 늘릴 수 없으면 횟수를 늘리라고 안내하지 않는다.
+func TestFewSamplesNote(t *testing.T) {
+	report := reportOf(ready(time.Second), ready(time.Second), ready(time.Second))
+	probe, _ := recommend.Startup(report)
+	for language, note := range map[Language]string{
+		English: "note: these runs may have missed an occasional slow start",
+		Korean:  "참고: 이번 측정에서 드물게 발생하는 느린 시작을 놓쳤을 수 있습니다",
+	} {
+		for _, moreRuns := range []bool{true, false} {
+			got := render(t, language, func(c *Console) { c.Recommendation(report.Config, probe, moreRuns) })
+			if strings.Count(got, note) != 1 || strings.Contains(got, "--runs") != moreRuns {
+				t.Errorf("%s: Recommendation() =\n%s\nwant one note, --runs shown %v", language, got, moreRuns)
+			}
+		}
 	}
 }
 

@@ -135,12 +135,11 @@ func (r Report) KeptID() string {
 // Ready는 성공한 회차 수를 센다. 컨테이너 수와 관계없이 회차 하나를 한 번으로 센다.
 func (r Rounds) Ready() int { return len(r.succeeded()) }
 
-// succeeded는 성공한 회차만 고른다. 여러 개를 함께 시작한 회차는 시작이 겹쳤다고 확인된 것만 성공이다.
+// succeeded는 성공한 회차만 고른다.
 func (r Rounds) succeeded() Rounds {
 	var found Rounds
 	for _, round := range r {
-		overlapped, _ := round.Overlapped()
-		if round.Ready() && (len(round.Results) == 1 || overlapped) {
+		if round.succeeded() {
 			found = append(found, round)
 		}
 	}

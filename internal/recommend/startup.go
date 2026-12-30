@@ -53,7 +53,7 @@ type Hold struct {
 	Reason Reason
 	// Concurrency는 함께 시작한 컨테이너 수다. 단독이면 1이고, 측정값이 아니라 입력에서 나온 사유면 0이다.
 	Concurrency int
-	// Spread는 그 조건의 편차다. Reason이 LargeSpread일 때만 채운다.
+	// Spread는 그 조건에서 회차별로 가장 느린 값의 편차다. Reason이 LargeSpread일 때만 채운다.
 	Spread Spread
 	// Memory는 앱이 메모리 부족으로 종료됐을 수 있다는 근거다. 같은 안내를 되풀이하지 않도록 사유 하나에만 채운다.
 	Memory MemoryEvidence
@@ -105,15 +105,58 @@ func (p StartupProbe) Budget() time.Duration {
 	return p.Period * time.Duration(p.FailureThreshold)
 }
 
-// Spread는 통계에 쓴 준비 시간의 편차다. 표시한 숫자로 같은 판정을 할 수 있도록 밀리초로 올림한다.
+// Spread는 가장 빠른 값과 가장 느린 값의 편차다. 표시한 숫자로 같은 판정을 할 수 있도록 밀리초로 올림한다.
 type Spread struct {
 	Fastest, Slowest time.Duration
 }
 
-// spreadOf는 쓸 수 있는 표본이 없으면 빈 값을 반환한다.
-func spreadOf(rounds measure.Rounds) Spread {
-	stats, _ := rounds.Stats()
-	return Spread{Fastest: measure.CeilMillisecond(stats.Min), Slowest: measure.CeilMillisecond(stats.Max)}
+// SlowestSpread는 비교할 수 있는 회차의 수와, 회차마다 가장 느린 값 하나씩을 골라 비교한 편차다.
+// 추천값을 가장 느린 값으로 계산하므로 그 값이 회차마다 비슷한지 본다. 비교할 회차가 없으면 편차는 비어 있다.
+func SlowestSpread(rounds measure.Rounds) (compared int, spread Spread) {
+	for _, round := range rounds {
+		if !round.Comparable() {
+			continue
+		}
+		_, _, slowest := round.ReadyRange()
+		slowest = measure.CeilMillisecond(slowest)
+		if compared == 0 || slowest < spread.Fastest {
+			spread.Fastest = slowest
+		}
+		spread.Slowest = max(spread.Slowest, slowest)
+		compared++
+	}
+	return compared, spread
+}
+
+// UnevenRounds는 함께 시작한 컨테이너의 준비 시간이 크게 다른 회차다. 추천을 보류하지는 않는다.
+type UnevenRounds struct {
+	// Compared는 확인한 회차 수이고 Count는 그중 편차가 큰 회차 수다.
+	Compared, Count int
+	// Widest는 차이가 가장 큰 회차의 편차이고 Number는 1부터 센 그 회차의 번호다. Count가 0이면 쓰지 않는다.
+	Widest Spread
+	Number int
+}
+
+// Uneven은 비교할 수 있는 회차에서 컨테이너 사이의 편차를 보류 기준과 같은 기준으로 확인한다.
+// 차례로 기다리는 앱은 회차마다 가장 느린 값이 같아 SlowestSpread로는 드러나지 않는다.
+func Uneven(rounds measure.Rounds) UnevenRounds {
+	var found UnevenRounds
+	for i, round := range rounds {
+		if !round.Comparable() {
+			continue
+		}
+		found.Compared++
+		_, fastest, slowest := round.ReadyRange()
+		spread := Spread{Fastest: measure.CeilMillisecond(fastest), Slowest: measure.CeilMillisecond(slowest)}
+		if !spread.large() {
+			continue
+		}
+		found.Count++
+		if spread.Difference() > found.Widest.Difference() {
+			found.Widest, found.Number = spread, i+1
+		}
+	}
+	return found
 }
 
 func (s Spread) Difference() time.Duration { return s.Slowest - s.Fastest }
@@ -131,13 +174,15 @@ func Startup(report measure.Report) (StartupProbe, []Hold) {
 		return StartupProbe{}, holds
 	}
 
-	slowest, basis, concurrency := spreadOf(report.Single).Slowest, SingleSlowest, 1
+	// 보류 사유가 없으면 모든 회차를 비교할 수 있으므로 전체에서 가장 느린 값이다.
+	_, single := SlowestSpread(report.Single)
+	slowest, basis, concurrency := single.Slowest, SingleSlowest, 1
 	if report.Compares() {
 		concurrency = report.Config.Concurrency
-		switch together := spreadOf(report.Concurrent).Slowest; {
-		case together > slowest:
-			slowest, basis = together, ConcurrentSlowest
-		case together == slowest:
+		switch _, together := SlowestSpread(report.Concurrent); {
+		case together.Slowest > slowest:
+			slowest, basis = together.Slowest, ConcurrentSlowest
+		case together.Slowest == slowest:
 			basis = EquallySlow
 		}
 	}
@@ -174,7 +219,7 @@ func holdsOf(report measure.Report) []Hold {
 	add := func(reason Reason, concurrency int, rounds measure.Rounds) {
 		hold := Hold{Reason: reason, Concurrency: concurrency}
 		if reason == LargeSpread {
-			hold.Spread = spreadOf(rounds)
+			_, hold.Spread = SlowestSpread(rounds)
 		}
 		holds = append(holds, hold)
 	}
@@ -237,7 +282,7 @@ func reasonsIn(rounds measure.Rounds) map[Reason]bool {
 	if rounds.Ready() < MinReadyRuns {
 		found[TooFewReadyRuns] = true
 	}
-	if spreadOf(rounds).large() {
+	if _, spread := SlowestSpread(rounds); spread.large() {
 		found[LargeSpread] = true
 	}
 	for _, round := range rounds {

@@ -447,6 +447,16 @@ func TestPrintRecommendationHoldsOnConcurrentFailure(t *testing.T) {
 		t.Fatalf("printRecommendation() = %d, want a recommendation before the failure\n%s", got, stdout.String())
 	}
 
+	// 최대 횟수로 쟀으면 더 늘리라고 안내하지 않는다.
+	for requested, want := range map[int]bool{maxRuns - 1: true, maxRuns: false} {
+		report.Requested = requested
+		stdout.Reset()
+		printRecommendation(output.New(&stdout, &stderr, output.English), report)
+		if got := strings.Contains(stdout.String(), "more --runs"); got != want {
+			t.Errorf("%d runs: stdout = %q, want advice on --runs %v", requested, stdout.String(), want)
+		}
+	}
+
 	report.Concurrent = append(report.Concurrent, measure.Round{Results: []measure.StartupResult{ready, ready, timedOut, ready}})
 	stdout.Reset()
 	if got := printRecommendation(output.New(&stdout, &stderr, output.English), report); got != exitNotReady {

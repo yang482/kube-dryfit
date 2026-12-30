@@ -113,7 +113,7 @@ func printRecommendation(console *output.Console, report measure.Report) int {
 		console.Held(report.Config, holds)
 		return exitNotReady
 	}
-	console.Recommendation(report.Config, probe)
+	console.Recommendation(report.Config, probe, report.Requested < maxRuns)
 	return exitOK
 }
 

@@ -18,7 +18,7 @@ const (
 	gibibyte = 1 << 30
 )
 
-// Console은 결과를 stdout에, 진행 상황과 경고, 오류를 stderr에 쓴다.
+// Console은 결과와 그 해석에 필요한 주의를 stdout에, 진행 상황과 실행 환경 경고, 오류를 stderr에 쓴다.
 type Console struct {
 	stdout  *resultWriter
 	stderr  io.Writer
@@ -143,20 +143,7 @@ func (c *Console) Round(cfg measure.Config, number, total int, round measure.Rou
 
 // describeGroup은 준비된 컨테이너 수와 준비 시간의 범위를 한 줄로 만든다.
 func (c *Console) describeGroup(round measure.Round) string {
-	var ready int
-	var fastest, slowest time.Duration
-	for _, result := range round.Results {
-		if result.Outcome != measure.Ready {
-			continue
-		}
-		if ready == 0 || result.ReadyAfter < fastest {
-			fastest = result.ReadyAfter
-		}
-		if ready == 0 || result.ReadyAfter > slowest {
-			slowest = result.ReadyAfter
-		}
-		ready++
-	}
+	ready, fastest, slowest := round.ReadyRange()
 	gap := c.seconds(round.StartGap())
 	if ready == 0 {
 		return c.text(groupNoneReady, len(round.Results), gap)
@@ -227,6 +214,7 @@ func (c *Console) Summary(report measure.Report) {
 		return
 	}
 	c.rounds(label, excludedContainers, report.Requested, report.Concurrent)
+	c.roundSpread(label, report.Concurrent)
 	if ratio, ok := report.Slowdown(); ok {
 		c.result(slowdownLine, report.Config.Concurrency, ratio)
 	}
@@ -256,8 +244,26 @@ func (c *Console) rounds(label string, excludedKey key, requested int, rounds me
 	line(statsLine, c.seconds(stats.Min), c.seconds(stats.Median), c.seconds(stats.Max), stats.Samples)
 }
 
+// roundSpread는 함께 시작한 회차마다 가장 느린 값의 범위를 표시하고, 한 회차 안의 편차가 크면 주의를 덧붙인다.
+func (c *Console) roundSpread(label string, rounds measure.Rounds) {
+	compared, spread := recommend.SlowestSpread(rounds)
+	switch compared {
+	case 0:
+		return
+	case 1:
+		fmt.Fprintln(c.stdout, label+c.text(slowestOnce, c.seconds(spread.Slowest)))
+	default:
+		fmt.Fprintln(c.stdout, label+c.text(slowestRange, c.seconds(spread.Fastest), c.seconds(spread.Slowest), compared))
+	}
+	if uneven := recommend.Uneven(rounds); uneven.Count > 0 {
+		fmt.Fprintln(c.stdout, label+c.text(unevenRounds, uneven.Count, uneven.Compared,
+			uneven.Number, c.seconds(uneven.Widest.Fastest), c.seconds(uneven.Widest.Slowest)))
+	}
+}
+
 // Recommendation은 계산 근거와 YAML 조각을 표시한다. YAML은 stdout의 마지막에 쓴다.
-func (c *Console) Recommendation(cfg measure.Config, probe recommend.StartupProbe) {
+// moreRuns는 측정 횟수를 더 늘릴 수 있는지 뜻한다.
+func (c *Console) Recommendation(cfg measure.Config, probe recommend.StartupProbe, moreRuns bool) {
 	slowest := c.seconds(probe.Slowest)
 	scope, basis, yamlSource := c.text(singleInstance), c.text(basisSingle, slowest), c.text(sourceSingle, slowest)
 	if probe.Concurrency > 1 {
@@ -277,6 +283,11 @@ func (c *Console) Recommendation(cfg measure.Config, probe recommend.StartupProb
 	c.result(recommendation, scope)
 	c.result(basisLine, basis, slowest, probe.Factor, c.seconds(probe.MinWait), c.seconds(probe.Wait),
 		wholeSeconds(probe.Period), probe.FailureThreshold, wholeSeconds(probe.Budget()))
+	if moreRuns {
+		c.result(fewSamplesMoreRuns)
+	} else {
+		c.result(fewSamples)
+	}
 	fmt.Fprintln(c.stdout)
 	io.WriteString(c.stdout, startupProbeYAML(cfg, probe, scope,
 		c.text(yamlBasis, c.cpu(cfg.Limits.MilliCPU), c.memory(cfg.Limits.MemoryBytes), yamlSource),
@@ -320,8 +331,12 @@ func (c *Console) reason(hold recommend.Hold) string {
 	if !ok {
 		return string(hold.Reason)
 	}
-	spread := hold.Spread
+	spread, times := hold.Spread, c.text(startupTimes)
+	if hold.Concurrency > 1 {
+		times = c.text(slowestTimes)
+	}
 	return strings.NewReplacer(
+		"{times}", times,
 		"{minReadyRuns}", strconv.Itoa(recommend.MinReadyRuns),
 		"{fastest}", c.seconds(spread.Fastest),
 		"{slowest}", c.seconds(spread.Slowest),
