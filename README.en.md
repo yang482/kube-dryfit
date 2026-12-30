@@ -70,7 +70,7 @@ The recommendation waits twice as long as the slowest run, and never less than 3
 Download the Linux archive and `SHA256SUMS` from [Releases](https://github.com/yang482/kube-dryfit/releases). Set `VERSION` to a version listed there, and set `ARCH` to `arm64` for an ARM64 server.
 
 ```sh
-VERSION=v0.1.0
+VERSION=v0.1.1
 ARCH=amd64
 URL=https://github.com/yang482/kube-dryfit/releases/download/$VERSION
 curl -fLO "$URL/kube-dryfit_${VERSION}_linux_${ARCH}.tar.gz"
@@ -80,7 +80,7 @@ curl -fLO "$URL/SHA256SUMS"
 For an air-gapped server, download both files on a machine with internet access and copy them over. On the server, the commands below extract the archive and print the version only if the file's checksum and name are listed in `SHA256SUMS`. Use the same `VERSION` and `ARCH` as in the download. If the version is not printed, download both files again.
 
 ```sh
-VERSION=v0.1.0
+VERSION=v0.1.1
 ARCH=amd64
 FILE="kube-dryfit_${VERSION}_linux_${ARCH}.tar.gz"
 

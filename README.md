@@ -70,7 +70,7 @@ startupProbe:
 [Releases](https://github.com/yang482/kube-dryfit/releases)에서 Linux용 압축 파일과 `SHA256SUMS`를 받습니다. `VERSION`에는 Releases에 있는 버전을 적고, ARM64 서버라면 `ARCH`를 `arm64`로 바꾸세요.
 
 ```sh
-VERSION=v0.1.0
+VERSION=v0.1.1
 ARCH=amd64
 URL=https://github.com/yang482/kube-dryfit/releases/download/$VERSION
 curl -fLO "$URL/kube-dryfit_${VERSION}_linux_${ARCH}.tar.gz"
@@ -80,7 +80,7 @@ curl -fLO "$URL/SHA256SUMS"
 폐쇄망 서버라면 인터넷이 되는 PC에서 두 파일을 받아 옮기세요. 서버에서 아래 명령을 실행하면 받은 파일의 체크섬과 이름이 `SHA256SUMS`에 있을 때만 압축을 풀고 버전을 출력합니다. `VERSION`과 `ARCH`는 받을 때와 같게 적습니다. 버전이 출력되지 않으면 두 파일을 다시 받으세요.
 
 ```sh
-VERSION=v0.1.0
+VERSION=v0.1.1
 ARCH=amd64
 FILE="kube-dryfit_${VERSION}_linux_${ARCH}.tar.gz"
 
