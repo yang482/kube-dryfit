@@ -20,7 +20,9 @@ const (
 	safetyFactor = 2
 	minWait      = 30 * time.Second
 	probePeriod  = 5 * time.Second
-	probeTimeout = time.Second
+	// fastProbePeriod는 가장 느린 값이 probePeriod보다 짧을 때 쓴다. 첫 검사 전에 준비된 앱이 검사를 기다리는 시간을 줄인다.
+	fastProbePeriod = time.Second
+	probeTimeout    = time.Second
 )
 
 // Reason은 추천을 보류하는 사유의 코드다. 표시할 문구는 출력 단계에서 정한다.
@@ -187,11 +189,15 @@ func Startup(report measure.Report) (StartupProbe, []Hold) {
 		}
 	}
 
+	period := probePeriod
+	if slowest < probePeriod {
+		period = fastProbePeriod
+	}
 	wait := max(slowest*safetyFactor, minWait)
 	return StartupProbe{
-		Period:           probePeriod,
+		Period:           period,
 		Timeout:          probeTimeout,
-		FailureThreshold: int((wait + probePeriod - 1) / probePeriod),
+		FailureThreshold: int((wait + period - 1) / period),
 		Slowest:          slowest,
 		Basis:            basis,
 		Concurrency:      concurrency,

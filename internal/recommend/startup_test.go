@@ -41,9 +41,14 @@ func TestStartupCandidate(t *testing.T) {
 		slowest       time.Duration
 		wantSlowest   time.Duration // 비어 있으면 slowest와 같다.
 		wantWait      time.Duration
+		wantPeriod    time.Duration // 비어 있으면 5초다.
 		wantThreshold int
 	}{
-		{name: "minimum", slowest: second, wantWait: 30 * second, wantThreshold: 6},
+		{name: "fast", slowest: second, wantWait: 30 * second, wantPeriod: second, wantThreshold: 30},
+		{name: "just below the period", slowest: 4999 * time.Millisecond, wantWait: 30 * second, wantPeriod: second, wantThreshold: 30},
+		{name: "rounded up to the period", slowest: 5*second - 1, wantSlowest: 5 * second, wantWait: 30 * second, wantThreshold: 6},
+		{name: "at the period", slowest: 5 * second, wantWait: 30 * second, wantThreshold: 6},
+		{name: "just above the period", slowest: 5001 * time.Millisecond, wantWait: 30 * second, wantThreshold: 6},
 		{name: "at minimum", slowest: 15 * second, wantWait: 30 * second, wantThreshold: 6},
 		{name: "just above minimum", slowest: 15*second + 1, wantSlowest: 15001 * time.Millisecond, wantWait: 30002 * time.Millisecond, wantThreshold: 7},
 		{name: "one millisecond above minimum", slowest: 15001 * time.Millisecond, wantWait: 30002 * time.Millisecond, wantThreshold: 7},
@@ -62,14 +67,17 @@ func TestStartupCandidate(t *testing.T) {
 			if tt.wantSlowest == 0 {
 				tt.wantSlowest = tt.slowest
 			}
+			if tt.wantPeriod == 0 {
+				tt.wantPeriod = 5 * second
+			}
 			want := StartupProbe{
-				Period: 5 * second, Timeout: second, FailureThreshold: tt.wantThreshold,
+				Period: tt.wantPeriod, Timeout: second, FailureThreshold: tt.wantThreshold,
 				Slowest: tt.wantSlowest, Basis: SingleSlowest, Concurrency: 1, Factor: 2, MinWait: 30 * second, Wait: tt.wantWait,
 			}
 			if got != want {
 				t.Errorf("Startup() = %+v, want %+v", got, want)
 			}
-			if budget := got.Budget(); budget < tt.wantWait || budget-tt.wantWait >= 5*second {
+			if budget := got.Budget(); budget < tt.wantWait || budget-tt.wantWait >= tt.wantPeriod {
 				t.Errorf("Budget() = %v, want at least %v within one period", budget, tt.wantWait)
 			}
 		})
@@ -195,28 +203,46 @@ func TestStartupUsesSlowerCondition(t *testing.T) {
 		report        measure.Report
 		wantSlowest   time.Duration
 		wantBasis     Basis
+		wantPeriod    time.Duration
 		wantThreshold int
 	}{
 		{
 			name:   "concurrent is slower",
 			report: concurrentReport([]float64{7, 7, 8}, round, together(19, 20, 20, 21.3), round), wantSlowest: 21300 * time.Millisecond,
-			wantBasis: ConcurrentSlowest, wantThreshold: 9,
+			wantBasis: ConcurrentSlowest, wantPeriod: 5 * second, wantThreshold: 9,
 		},
 		{
 			name:   "single is slower",
 			report: concurrentReport([]float64{21, 21.3, 21}, together(16, 16, 16, 17), together(16, 16, 16, 17), together(16, 16, 16, 17)), wantSlowest: 21300 * time.Millisecond,
-			wantBasis: SingleSlowest, wantThreshold: 9,
+			wantBasis: SingleSlowest, wantPeriod: 5 * second, wantThreshold: 9,
 		},
 		{
 			name:   "equal",
 			report: concurrentReport([]float64{20, 21, 20}, round, round, round), wantSlowest: 21 * second,
-			wantBasis: EquallySlow, wantThreshold: 9,
+			wantBasis: EquallySlow, wantPeriod: 5 * second, wantThreshold: 9,
 		},
 		{
 			// 화면에 같은 숫자로 보이면 같은 값으로 다룬다.
 			name:   "equal after rounding",
 			report: concurrentReport([]float64{20, 21, 20}, justBelow, justBelow, justBelow), wantSlowest: 21 * second,
-			wantBasis: EquallySlow, wantThreshold: 9,
+			wantBasis: EquallySlow, wantPeriod: 5 * second, wantThreshold: 9,
+		},
+		{
+			name:   "both are fast",
+			report: concurrentReport([]float64{1, 1, 1}, together(2, 2, 2, 4.9), together(2, 2, 2, 4.9), together(2, 2, 2, 4.9)), wantSlowest: 4900 * time.Millisecond,
+			wantBasis: ConcurrentSlowest, wantPeriod: second, wantThreshold: 30,
+		},
+		{
+			// 단독이 빨라도 동시 시작이 느리면 간격을 줄이지 않는다.
+			name:   "only single is fast",
+			report: concurrentReport([]float64{1, 1, 1}, together(2, 2, 2, 5), together(2, 2, 2, 5), together(2, 2, 2, 5)), wantSlowest: 5 * second,
+			wantBasis: ConcurrentSlowest, wantPeriod: 5 * second, wantThreshold: 6,
+		},
+		{
+			// 동시 시작이 빨라도 단독이 느리면 간격을 줄이지 않는다.
+			name:   "only concurrent is fast",
+			report: concurrentReport([]float64{5, 5, 5}, together(2, 2, 2, 4.9), together(2, 2, 2, 4.9), together(2, 2, 2, 4.9)), wantSlowest: 5 * second,
+			wantBasis: SingleSlowest, wantPeriod: 5 * second, wantThreshold: 6,
 		},
 	}
 
@@ -226,8 +252,9 @@ func TestStartupUsesSlowerCondition(t *testing.T) {
 			if len(holds) != 0 {
 				t.Fatalf("Startup() holds = %+v, want none", holds)
 			}
-			if got.Slowest != tt.wantSlowest || got.Basis != tt.wantBasis || got.Concurrency != 4 || got.FailureThreshold != tt.wantThreshold {
-				t.Errorf("Startup() = %+v, want slowest %v (%s), threshold %d", got, tt.wantSlowest, tt.wantBasis, tt.wantThreshold)
+			if got.Slowest != tt.wantSlowest || got.Basis != tt.wantBasis || got.Concurrency != 4 ||
+				got.Period != tt.wantPeriod || got.FailureThreshold != tt.wantThreshold {
+				t.Errorf("Startup() = %+v, want slowest %v (%s), period %v, threshold %d", got, tt.wantSlowest, tt.wantBasis, tt.wantPeriod, tt.wantThreshold)
 			}
 		})
 	}

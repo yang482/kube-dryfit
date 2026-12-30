@@ -112,16 +112,17 @@ jobs:
           # 마지막에 출력한 YAML 조각만 꺼내 추천값을 확인한다
           check_probe() {
             printf '%s\n' 'startupProbe:' '  httpGet:' '    path: /ready' '    port: 8080' \
-              '  periodSeconds: 5' '  timeoutSeconds: 1' '  failureThreshold: 6' |
+              "  periodSeconds: $2" '  timeoutSeconds: 1' "  failureThreshold: $3" |
               diff - <(sed -n '/^startupProbe:/,$p' "$1")
           }
-          check_probe ready.txt
+          # 가장 느린 값이 5초 미만이면 1초마다 검사한다
+          check_probe ready.txt 1 30
 
           # 장비가 느려도 첫 컨테이너가 준비되기 전에 모두 시작하도록 준비를 늦춘다
-          echo 'SAMPLE_START_DELAY=2s' > concurrent.env
+          echo 'SAMPLE_START_DELAY=5s' > concurrent.env
           expect 0 ./kube-dryfit "${args[@]}" --concurrency 4 --env-file concurrent.env > concurrent.txt
           cat concurrent.txt
-          check_probe concurrent.txt
+          check_probe concurrent.txt 5 6
           grep -qF '[4 concurrent] runs: 3 requested, 3 completed, 3 ready, 0 failed' concurrent.txt
           grep -qF '(samples: 12)' concurrent.txt
           grep -qxF '# Measured single and 4 concurrent starts; other counts not verified' concurrent.txt

@@ -286,7 +286,7 @@ func measureArgs(extra ...string) []string {
 }
 
 const (
-	candidateField = "failureThreshold: 6"
+	candidateField = "periodSeconds: 1\n  timeoutSeconds: 1\n  failureThreshold: 30"
 	heldText       = "no startupProbe recommendation:"
 )
 
