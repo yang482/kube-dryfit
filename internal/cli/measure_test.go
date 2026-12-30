@@ -208,6 +208,9 @@ func (f *fakeRuntime) Remove(context.Context, measure.Run, bool) error {
 
 func (f *fakeRuntime) Preserve(context.Context, measure.Run) (string, error) { return "kept-id", nil }
 
+// gatedReadyDelay는 시계가 드물게 갱신되는 Windows에서도 시작과 준비가 같은 시각으로 기록되지 않게 한다.
+const gatedReadyDelay = 20 * time.Millisecond
+
 // gatedRuntime은 만든 컨테이너가 모두 시작한 뒤에야 준비됐다고 응답해, 시작이 항상 겹치게 한다.
 type gatedRuntime struct {
 	*fakeRuntime
@@ -225,10 +228,11 @@ func newGatedRuntime(t *testing.T) *gatedRuntime {
 	g.started = sync.NewCond(&g.mu)
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		g.mu.Lock()
-		defer g.mu.Unlock()
 		for len(g.waiting) > 0 {
 			g.started.Wait()
 		}
+		g.mu.Unlock()
+		time.Sleep(gatedReadyDelay)
 	}))
 	t.Cleanup(server.Close)
 	g.fakeRuntime = &fakeRuntime{address: strings.TrimPrefix(server.URL, "http://")}
