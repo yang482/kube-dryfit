@@ -502,6 +502,11 @@ func TestInspect(t *testing.T) {
 			output: `{"state":{"running":false,"exitCode":1,"startedAt":"2026-01-02T03:04:05.123456789Z"},"ports":{}}`,
 			want:   measure.State{ExitCode: 1, StartedAt: startedAt},
 		},
+		{
+			name:   "killed for running out of memory",
+			output: `{"state":{"running":false,"exitCode":137,"oomKilled":true,"startedAt":"2026-01-02T03:04:05.123456789Z"},"ports":{}}`,
+			want:   measure.State{ExitCode: 137, OOMKilled: true, StartedAt: startedAt},
+		},
 	}
 
 	for _, tt := range tests {

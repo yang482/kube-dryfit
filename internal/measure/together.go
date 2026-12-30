@@ -173,7 +173,7 @@ func checkStillRunning(ctx context.Context, runtime Runtime, cfg Config, members
 			return fmt.Errorf("inspect container after ready: %w", err)
 		}
 		if !state.Running {
-			results[i].ExitedAfterReady, results[i].ExitCode = true, state.ExitCode
+			results[i].ExitedAfterReady, results[i].ExitCode, results[i].OOMKilled = true, state.ExitCode, state.OOMKilled
 		}
 		return nil
 	})

@@ -108,7 +108,7 @@ func (c *Console) Round(cfg measure.Config, number, total int, round measure.Rou
 		for i, result := range round.Results {
 			switch {
 			case result.ExitedAfterReady:
-				c.result(containerLine, i+1, c.text(exitedAfterReady, result.ExitCode))
+				c.result(containerLine, i+1, c.text(exitedAfterReady, result.ExitCode)+c.oom(result))
 			case result.Outcome != measure.Ready:
 				c.result(containerLine, i+1, c.describe(result))
 			}
@@ -169,7 +169,7 @@ func (c *Console) describe(result measure.StartupResult) string {
 	case measure.Ready:
 		return c.text(runReady, c.seconds(result.ReadyAfter), result.LastStatus, c.seconds(result.HostElapsed))
 	case measure.Exited:
-		text = c.text(runExited, result.ExitCode)
+		text = c.text(runExited, result.ExitCode) + c.oom(result)
 	default:
 		text = c.text(runTimedOut)
 	}
@@ -180,6 +180,18 @@ func (c *Console) describe(result measure.StartupResult) string {
 		text += c.text(lastStatus, result.LastStatus)
 	}
 	return text
+}
+
+// oom은 종료된 앱에 덧붙일 메모리 부족 여부다. 런타임의 기록만 옮기고 원인은 판단하지 않는다.
+func (c *Console) oom(result measure.StartupResult) string {
+	switch {
+	case result.OOMKilled:
+		return c.text(oomReported)
+	case result.OOMUnconfirmed:
+		return c.text(oomUnconfirmed)
+	default:
+		return ""
+	}
 }
 
 // Summary는 측정 조건과 통계를 표시한다. 측정을 시작하지 못했으면 아무것도 쓰지 않는다.
@@ -276,11 +288,26 @@ func (c *Console) Held(cfg measure.Config, holds []recommend.Hold) {
 	c.result(held)
 	for _, hold := range holds {
 		text := c.label(cfg, hold.Concurrency) + c.reason(hold)
-		if hold.Reason == recommend.AppTimedOut && hold.Concurrency > 1 {
-			text += c.text(concurrentTimeout)
-		}
+		text += c.memoryAdvice(cfg, hold.Memory)
 		fmt.Fprintf(c.stdout, "  - %s\n", text)
 	}
+}
+
+// memoryAdvice는 메모리 부족을 의심할 근거가 있을 때 덧붙일 안내다.
+func (c *Console) memoryAdvice(cfg measure.Config, evidence recommend.MemoryEvidence) string {
+	var advice string
+	switch evidence {
+	case recommend.OOMReported:
+		advice = c.text(adviseOOM)
+	case recommend.ExitedWith137:
+		advice = c.text(advise137)
+	default:
+		return ""
+	}
+	if limit := cfg.Limits.MemoryBytes; limit.Value != 0 {
+		advice += c.text(adviseMemoryLimit, c.memory(limit))
+	}
+	return advice
 }
 
 func (c *Console) reason(hold recommend.Hold) string {

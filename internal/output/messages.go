@@ -23,6 +23,8 @@ const (
 	groupNoneReady
 	containerLine
 	exitedAfterReady
+	oomReported
+	oomUnconfirmed
 	lastError
 	lastStatus
 	runPosition
@@ -58,7 +60,9 @@ const (
 	sourceEqual
 	yamlBasis
 	held
-	concurrentTimeout
+	adviseOOM
+	advise137
+	adviseMemoryLimit
 	keptContainer
 	interrupted
 	errorLine
@@ -98,7 +102,11 @@ var catalogs = map[Language]catalog{
 			sourceConcurrent:   "slowest with %d concurrent starts %s",
 			sourceSingleSlower: "slowest single-instance run %[2]s (slower than %[1]d concurrent starts)",
 			sourceEqual:        "slowest %[2]s (same for single and %[1]d concurrent starts)",
-			concurrentTimeout:  "; if this happens only with concurrent starts, measure again with a longer --max-wait",
+			oomReported:        ", docker reported an out-of-memory kill",
+			oomUnconfirmed:     ", could not check whether it ran out of memory",
+			adviseOOM:          "; docker reported that it was killed for running out of memory, so check the memory settings of the container and the available memory of the docker host",
+			advise137:          "; the app exited with code 137, so check whether it ran out of memory or was killed from outside",
+			adviseMemoryLimit:  "; also check that --memory %s is enough",
 			measuring:          "measuring %s (runs %d, max wait %s per run)",
 			runLine:            "run %d/%d: %s",
 			runReady:           "ready after %s (HTTP %d, host elapsed %s)",
@@ -136,7 +144,7 @@ var catalogs = map[Language]catalog{
 		},
 		reasons: map[recommend.Reason]string{
 			recommend.AppExited:          "the app exited before becoming ready; check the port, path, and dependent services",
-			recommend.AppTimedOut:        "the app did not become ready within the maximum wait; check the port, path, and dependent services",
+			recommend.AppTimedOut:        "the app did not become ready within the maximum wait; only HTTP GET checks are supported; check the port, path, and dependent services, and if the app starts slowly, measure again with a longer --max-wait",
 			recommend.ExitedAfterReady:   "the app became ready but was no longer running at the final check; check memory and the connection limits of dependent services",
 			recommend.StartedApart:       "a container became ready before the last one had started, so the starts did not overlap; check the load on the docker host and measure again",
 			recommend.Redirected:         "the path returned a redirect; check whether it leads elsewhere, such as a login page",
@@ -173,7 +181,11 @@ var catalogs = map[Language]catalog{
 			sourceConcurrent:   "%d개 동시 시작 최댓값 %s",
 			sourceSingleSlower: "단독 실행 최댓값 %[2]s (%[1]d개 동시 시작보다 느림)",
 			sourceEqual:        "최댓값 %[2]s (단독과 %[1]d개 동시 시작이 같음)",
-			concurrentTimeout:  ". 동시에 시작할 때만 생기면 --max-wait를 늘려 다시 측정하세요",
+			oomReported:        ", Docker가 메모리 부족에 따른 종료를 보고함",
+			oomUnconfirmed:     ", 메모리 부족 여부는 확인하지 못함",
+			adviseOOM:          ". Docker가 메모리 부족에 따른 종료를 보고했습니다. 컨테이너의 메모리 설정과 장비의 가용 메모리를 확인하세요",
+			advise137:          ". 앱이 코드 137로 종료됐습니다. 메모리 부족이나 외부 강제 종료가 있었는지 확인하세요",
+			adviseMemoryLimit:  ". 지정한 --memory 값 %s도 충분한지 확인하세요",
 			measuring:          "%s 측정 중 (%d회, 회차마다 최대 %s 대기)",
 			runLine:            "%d/%d회: %s",
 			runReady:           "%s 만에 준비됨 (HTTP %d, 호스트 기준 %s)",
@@ -211,7 +223,7 @@ var catalogs = map[Language]catalog{
 		},
 		reasons: map[recommend.Reason]string{
 			recommend.AppExited:          "앱이 준비되기 전에 종료됐습니다. 포트, 경로, 의존 서비스를 점검하세요",
-			recommend.AppTimedOut:        "앱이 최대 대기 시간 안에 준비되지 않았습니다. 포트, 경로, 의존 서비스를 점검하세요",
+			recommend.AppTimedOut:        "앱이 최대 대기 시간 안에 준비되지 않았습니다. HTTP GET 검사만 지원합니다. 포트, 경로, 의존 서비스를 점검하고, 시작이 느린 앱이면 --max-wait를 늘려 다시 측정하세요",
 			recommend.ExitedAfterReady:   "앱이 준비됐지만 마지막 상태 확인 때는 종료돼 있었습니다. 메모리와 의존 서비스의 연결 수 제한을 확인하세요",
 			recommend.StartedApart:       "마지막 컨테이너가 시작하기 전에 먼저 준비된 컨테이너가 있어 시작이 겹치지 않았습니다. Docker 장비의 부하를 확인한 뒤 다시 측정하세요",
 			recommend.Redirected:         "경로가 리다이렉트를 반환했습니다. 로그인 등 다른 경로로 이동하는지 확인하세요",

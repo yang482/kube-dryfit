@@ -140,7 +140,7 @@ func (g *groupRuntime) Inspect(_ context.Context, id string, _ int) (State, erro
 		return State{}, app.recheckErr
 	}
 	if closed(app.exit) {
-		return State{ExitCode: 100 + index, StartedAt: time.Now()}, app.inspectErr
+		return State{ExitCode: 100 + index, OOMKilled: true, StartedAt: time.Now()}, app.inspectErr
 	}
 	return State{Running: true, StartedAt: time.Now(), Address: g.addresses[index]}, app.inspectErr
 }
@@ -276,6 +276,9 @@ func TestTogetherReportsExitAfterReady(t *testing.T) {
 			}
 			if tt.wantExited && first.ExitCode != 100 {
 				t.Errorf("first exit code = %d, want 100", first.ExitCode)
+			}
+			if first.OOMKilled != tt.wantExited {
+				t.Errorf("first OOMKilled = %v, want %v", first.OOMKilled, tt.wantExited)
 			}
 			if second.Outcome != Ready || second.ExitedAfterReady {
 				t.Errorf("second result = %+v, want ready", second)

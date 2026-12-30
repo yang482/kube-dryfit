@@ -55,7 +55,22 @@ type Hold struct {
 	Concurrency int
 	// Spread는 그 조건의 편차다. Reason이 LargeSpread일 때만 채운다.
 	Spread Spread
+	// Memory는 앱이 메모리 부족으로 종료됐을 수 있다는 근거다. 같은 안내를 되풀이하지 않도록 사유 하나에만 채운다.
+	Memory MemoryEvidence
 }
+
+// MemoryEvidence는 메모리 부족을 의심하는 근거다. 근거가 없으면 비어 있다.
+type MemoryEvidence string
+
+const (
+	// OOMReported는 런타임이 메모리 부족에 따른 종료를 기록했음을 뜻한다.
+	OOMReported MemoryEvidence = "oom-reported"
+	// ExitedWith137은 그 기록 없이 종료 코드만 137임을 뜻한다. 앱이 직접 이 코드로 종료했을 수도 있다.
+	ExitedWith137 MemoryEvidence = "exited-with-137"
+)
+
+// killedExitCode는 SIGKILL로 종료된 프로세스의 종료 코드다.
+const killedExitCode = 137
 
 // Basis는 가장 느린 준비 시간이 나온 조건이다.
 type Basis string
@@ -174,7 +189,46 @@ func holdsOf(report measure.Report) []Hold {
 			add(reason, report.Config.Concurrency, report.Concurrent)
 		}
 	}
+	addMemoryEvidence(holds, report)
 	return holds
+}
+
+// addMemoryEvidence는 전체 기록에서 가장 분명한 근거를 그 근거가 나온 첫 번째 사유에 채운다.
+func addMemoryEvidence(holds []Hold, report measure.Report) {
+	for _, evidence := range []MemoryEvidence{OOMReported, ExitedWith137} {
+		for i, hold := range holds {
+			if hold.Reason != AppExited && hold.Reason != ExitedAfterReady {
+				continue
+			}
+			rounds := report.Single
+			if hold.Concurrency > 1 {
+				rounds = report.Concurrent
+			}
+			if hasMemoryEvidence(rounds, hold.Reason == ExitedAfterReady, evidence) {
+				holds[i].Memory = evidence
+				return
+			}
+		}
+	}
+}
+
+// hasMemoryEvidence는 준비되기 전에 종료된 앱, afterReady이면 준비된 뒤 종료된 앱에 evidence가 있는지 확인한다.
+func hasMemoryEvidence(rounds measure.Rounds, afterReady bool, evidence MemoryEvidence) bool {
+	for _, round := range rounds {
+		for _, result := range round.Results {
+			exited := result.Outcome == measure.Exited
+			if afterReady {
+				exited = result.ExitedAfterReady
+			}
+			if !exited {
+				continue
+			}
+			if evidence == OOMReported && result.OOMKilled || evidence == ExitedWith137 && result.ExitCode == killedExitCode {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reasonsIn은 한 조건의 기록에서 나온 보류 사유를 모은다. 조건을 섞으면 동시 시작이 느린 것까지 편차로 보게 된다.

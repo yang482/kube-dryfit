@@ -1,9 +1,10 @@
 // Command sample-app은 kube-dryfit 측정을 검증하기 위한 HTTP 앱이다.
-// 시작 지연, 시작 중 종료, 계속 준비되지 않는 상태, 준비된 뒤 종료를 환경 변수로 재현한다.
+// 시작 지연, 시작 중 종료, 계속 준비되지 않는 상태, 준비된 뒤 종료, 메모리 초과를 환경 변수로 재현한다.
 //
 //	SAMPLE_START_DELAY  포트를 열거나 종료하기 전에 기다릴 시간. 예: 3s (기본 0s)
 //	SAMPLE_MODE         ready(기본), exit(코드 1로 종료), unready(/ready가 계속 503),
-//	                    exit-after-ready(/ready에 한 번 성공 응답한 뒤 코드 1로 종료)
+//	                    exit-after-ready(/ready에 한 번 성공 응답한 뒤 코드 1로 종료),
+//	                    oom(메모리를 256MiB까지 사용. 제한이 더 작으면 강제로 종료된다)
 package main
 
 import (
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -31,11 +33,16 @@ const (
 	modeUnready = "unready"
 
 	modeExitAfterReady = "exit-after-ready"
+	modeOOM            = "oom"
+
+	// maxAllocation은 메모리 제한 없이 실행해도 장비의 메모리를 다 쓰지 않게 하는 상한이다.
+	maxAllocation = 256 << 20
 )
 
 var (
 	errStartupFailed    = errors.New("startup failed as requested")
 	errExitedAfterReady = errors.New("exited after ready as requested")
+	errNotKilled        = errors.New("memory limit is too high to be exceeded")
 )
 
 type config struct {
@@ -84,10 +91,10 @@ func loadConfig(getenv func(string) string) (config, error) {
 
 	if value := getenv(envMode); value != "" {
 		switch value {
-		case modeReady, modeExit, modeUnready, modeExitAfterReady:
+		case modeReady, modeExit, modeUnready, modeExitAfterReady, modeOOM:
 			cfg.mode = value
 		default:
-			return config{}, fmt.Errorf("%s must be one of %s, %s, %s, %s", envMode, modeReady, modeExit, modeUnready, modeExitAfterReady)
+			return config{}, fmt.Errorf("%s must be one of %s, %s, %s, %s, %s", envMode, modeReady, modeExit, modeUnready, modeExitAfterReady, modeOOM)
 		}
 	}
 	return cfg, nil
@@ -102,8 +109,12 @@ func serve(ctx context.Context, cfg config, listen func() (net.Listener, error))
 	case <-time.After(cfg.startDelay):
 	}
 
-	if cfg.mode == modeExit {
+	switch cfg.mode {
+	case modeExit:
 		return errStartupFailed
+	case modeOOM:
+		allocate(maxAllocation)
+		return errNotKilled
 	}
 
 	listener, err := listen()
@@ -143,6 +154,20 @@ func serve(ctx context.Context, cfg config, listen func() (net.Listener, error))
 		return fmt.Errorf("shut down http server: %w", err)
 	}
 	return result
+}
+
+// allocate는 total바이트를 나눠 할당하고 실제로 쓴다. 메모리 제한을 넘으면 돌아오지 않는다.
+func allocate(total int) {
+	const chunk = 8 << 20
+	var held [][]byte
+	for used := 0; used < total; used += chunk {
+		block := make([]byte, chunk)
+		for i := 0; i < len(block); i += os.Getpagesize() {
+			block[i] = 1
+		}
+		held = append(held, block)
+	}
+	runtime.KeepAlive(held)
 }
 
 // newHandler는 /ready에 성공으로 응답할 때마다 onReady를 호출한다.

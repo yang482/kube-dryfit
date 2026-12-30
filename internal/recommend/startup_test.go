@@ -329,3 +329,68 @@ func TestStartupHoldsPerCondition(t *testing.T) {
 		})
 	}
 }
+
+// 가장 분명한 근거 하나를, 그 근거가 나온 첫 번째 사유에만 채운다.
+func TestMemoryEvidence(t *testing.T) {
+	exit := func(code int, killed bool) measure.StartupResult {
+		return measure.StartupResult{Outcome: measure.Exited, ExitCode: code, OOMKilled: killed}
+	}
+	exitedLater := func(code int, killed bool) measure.StartupResult {
+		result := ready(second)
+		result.ExitedAfterReady, result.ExitCode, result.OOMKilled = true, code, killed
+		return result
+	}
+	unconfirmed := func(code int) measure.StartupResult {
+		result := exit(code, false)
+		result.OOMUnconfirmed = true
+		return result
+	}
+	good := ready(second)
+	together := func(single, last measure.StartupResult) measure.Report {
+		report := reportOf(good, good, good, single)
+		report.Config.Concurrency = 2
+		round := measure.Round{Results: []measure.StartupResult{good, last}}
+		report.Concurrent = measure.Rounds{round, round, round}
+		return report
+	}
+
+	tests := []struct {
+		name            string
+		report          measure.Report
+		want            MemoryEvidence
+		wantReason      Reason
+		wantConcurrency int
+	}{
+		{name: "reported", report: reportOf(good, good, good, exit(137, true)), want: OOMReported, wantReason: AppExited, wantConcurrency: 1},
+		{name: "exit code only", report: reportOf(good, good, good, exit(137, false)), want: ExitedWith137, wantReason: AppExited, wantConcurrency: 1},
+		{name: "other exit code", report: reportOf(good, good, good, exit(1, false))},
+		{name: "unconfirmed with 137", report: reportOf(good, good, good, unconfirmed(137)), want: ExitedWith137, wantReason: AppExited, wantConcurrency: 1},
+		{name: "unconfirmed with another code", report: reportOf(good, good, good, unconfirmed(1))},
+		{name: "reported with another code", report: reportOf(good, good, good, exit(1, true)), want: OOMReported, wantReason: AppExited, wantConcurrency: 1},
+		{name: "mixed runs", report: reportOf(exit(137, false), exit(137, true), exit(1, false)), want: OOMReported, wantReason: AppExited, wantConcurrency: 1},
+		{name: "reported only when concurrent", report: together(exit(137, false), exit(137, true)), want: OOMReported, wantReason: AppExited, wantConcurrency: 2},
+		{name: "after ready", report: together(good, exitedLater(137, true)), want: OOMReported, wantReason: ExitedAfterReady, wantConcurrency: 2},
+		{name: "code only after ready", report: together(good, exitedLater(137, false)), want: ExitedWith137, wantReason: ExitedAfterReady, wantConcurrency: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, holds := Startup(tt.report)
+			var found []Hold
+			for _, hold := range holds {
+				if hold.Memory != "" {
+					found = append(found, hold)
+				}
+			}
+			if tt.want == "" {
+				if len(found) != 0 {
+					t.Errorf("Startup() holds = %+v, want no memory evidence", holds)
+				}
+				return
+			}
+			if len(found) != 1 || found[0].Memory != tt.want || found[0].Reason != tt.wantReason || found[0].Concurrency != tt.wantConcurrency {
+				t.Errorf("Startup() holds = %+v, want only %q on %q with concurrency %d", holds, tt.want, tt.wantReason, tt.wantConcurrency)
+			}
+		})
+	}
+}

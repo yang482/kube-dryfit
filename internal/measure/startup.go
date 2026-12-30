@@ -18,6 +18,8 @@ const (
 	cleanupTimeout = 10 * time.Second
 	// preserveTimeout에는 앱이 종료 신호를 처리할 시간도 포함한다.
 	preserveTimeout = 20 * time.Second
+	// oomCheckTimeout은 종료된 앱의 메모리 부족 여부를 조회할 기한이다. 안내에만 쓰므로 짧게 둔다.
+	oomCheckTimeout = 5 * time.Second
 )
 
 // LabelRunID는 컨테이너에 회차 ID를 남기는 라벨이다.
@@ -79,8 +81,10 @@ type Spec struct {
 
 // State는 시작 요청 이후의 컨테이너 상태다.
 type State struct {
-	Running   bool
-	ExitCode  int
+	Running  bool
+	ExitCode int
+	// OOMKilled는 메모리 부족으로 종료됐다고 런타임이 기록했음을 뜻한다. 거짓이어도 메모리 부족이 아니라고 단정할 수 없다.
+	OOMKilled bool
 	StartedAt time.Time
 	// Address는 컨테이너 포트에 연결된 호스트 주소다. 연결이 없으면 비어 있다.
 	Address string
@@ -129,6 +133,10 @@ type StartupResult struct {
 	// ExitedAfterReady는 준비됐지만 함께 시작한 나머지의 결과가 모두 나온 직후 확인하니 종료돼 있었음을 뜻한다.
 	// Outcome은 Ready다. 컨테이너 하나만 잴 때는 확인하지 않는다.
 	ExitedAfterReady bool
+	// OOMKilled는 메모리 부족으로 종료됐다고 런타임이 기록했음을 뜻한다. ExitCode와 같은 때만 쓴다.
+	OOMKilled bool
+	// OOMUnconfirmed는 종료된 뒤의 상태를 조회하지 못해 OOMKilled를 알 수 없음을 뜻한다.
+	OOMUnconfirmed bool
 	// LastStatus와 LastError는 마지막으로 끝난 HTTP 요청의 결과다. 둘 중 하나만 채운다.
 	LastStatus int
 	LastError  error
@@ -209,7 +217,7 @@ func observe(ctx context.Context, runtime Runtime, id string, cfg Config) (Start
 		MemoryUnconfirmed: !cfg.Limits.memoryMatches(state.Limits),
 	}
 	if !state.Running {
-		result.Outcome, result.ExitCode = Exited, state.ExitCode
+		result.Outcome, result.ExitCode, result.OOMKilled = Exited, state.ExitCode, state.OOMKilled
 		return result, nil
 	}
 	if state.Address == "" {
@@ -262,6 +270,10 @@ func observe(ctx context.Context, runtime Runtime, id string, cfg Config) (Start
 			return StartupResult{}, ctx.Err()
 		case exitErr == nil:
 			result.Outcome, result.ExitCode = Exited, exitCode
+			result.OOMKilled, result.OOMUnconfirmed = oomKilled(ctx, runtime, id, cfg.Port)
+			if ctx.Err() != nil {
+				return StartupResult{}, ctx.Err()
+			}
 			return result, nil
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
 			result.Outcome = TimedOut
@@ -270,6 +282,18 @@ func observe(ctx context.Context, runtime Runtime, id string, cfg Config) (Start
 			return StartupResult{}, fmt.Errorf("wait for container: %w", exitErr)
 		}
 	}
+}
+
+// oomKilled는 종료 코드만으로 알 수 없는 메모리 부족 여부를 조회한다.
+// 앱이 종료된 것은 이미 확인했으므로 조회에 실패해도 오류로 보지 않고 확인하지 못했다고만 알린다.
+func oomKilled(ctx context.Context, runtime Runtime, id string, port int) (killed, unconfirmed bool) {
+	ctx, cancel := context.WithTimeout(ctx, oomCheckTimeout)
+	defer cancel()
+	state, err := runtime.Inspect(ctx, id, port)
+	if err != nil {
+		return false, true
+	}
+	return state.OOMKilled, false
 }
 
 func newHTTPClient() (*http.Client, func()) {

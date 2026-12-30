@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -29,6 +30,9 @@ type fakeRuntime struct {
 	state    State
 	// inspectDelay 동안 ctx가 취소되면 조회 오류를 반환한다.
 	inspectDelay time.Duration
+	// inspectExited는 두 번째 조회부터 쓴다. 없으면 처음과 같은 상태를 반환한다.
+	inspectExited func(ctx context.Context) (State, error)
+	inspections   int
 	// wait가 없으면 측정이 끝날 때까지 실행 중인 앱으로 본다.
 	wait func(ctx context.Context) (int, error)
 
@@ -63,6 +67,10 @@ func (f *fakeRuntime) Create(_ context.Context, spec Spec) (string, error) {
 func (f *fakeRuntime) Start(context.Context, string) error { return f.startErr }
 
 func (f *fakeRuntime) Inspect(ctx context.Context, _ string, _ int) (State, error) {
+	f.inspections++
+	if f.inspections > 1 && f.inspectExited != nil {
+		return f.inspectExited(ctx)
+	}
 	select {
 	case <-time.After(f.inspectDelay):
 	case <-ctx.Done():
@@ -227,15 +235,81 @@ func TestStartupExitedWhileProbing(t *testing.T) {
 }
 
 func TestStartupExitedBeforeInspect(t *testing.T) {
-	runtime := &fakeRuntime{state: State{ExitCode: 1}}
+	runtime := &fakeRuntime{state: State{ExitCode: 137, OOMKilled: true}}
 	result, err := startup(t.Context(), runtime, testConfig(time.Second))
 	if err != nil {
 		t.Fatalf("startup() error = %v", err)
 	}
-	if result.Outcome != Exited || result.ExitCode != 1 {
-		t.Errorf("startup() = %+v, want exit code 1", result)
+	if result.Outcome != Exited || result.ExitCode != 137 || !result.OOMKilled {
+		t.Errorf("startup() = %+v, want an out-of-memory kill with exit code 137", result)
+	}
+	// 처음 받은 상태에 필요한 값이 모두 있다.
+	if runtime.inspections != 1 {
+		t.Errorf("inspections = %d, want 1", runtime.inspections)
 	}
 	runtime.assertRemoved(t)
+}
+
+// 기다리는 도중 종료되면 종료 코드만 알 수 있으므로 메모리 부족 여부를 따로 조회한다.
+func TestStartupChecksOOMAfterExit(t *testing.T) {
+	tests := []struct {
+		name            string
+		state           State
+		inspectErr      error
+		interrupt       bool
+		wantKilled      bool
+		wantUnconfirmed bool
+	}{
+		{name: "killed", state: State{ExitCode: 137, OOMKilled: true}, wantKilled: true},
+		{name: "exited with 137 by itself", state: State{ExitCode: 137}},
+		{name: "check failed", inspectErr: errRuntime, wantUnconfirmed: true},
+		{name: "interrupted during check", inspectErr: context.Canceled, interrupt: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			runtime := &fakeRuntime{
+				state: startServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }),
+				wait:  func(context.Context) (int, error) { return 137, nil },
+				inspectExited: func(context.Context) (State, error) {
+					if tt.interrupt {
+						cancel()
+					}
+					return tt.state, tt.inspectErr
+				},
+			}
+
+			result, err := startup(ctx, runtime, testConfig(10*time.Second))
+			runtime.assertRemoved(t)
+			if tt.interrupt {
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("startup() = %+v, %v, want %v", result, err, context.Canceled)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("startup() error = %v", err)
+			}
+			if result.Outcome != Exited || result.ExitCode != 137 || result.OOMKilled != tt.wantKilled || result.OOMUnconfirmed != tt.wantUnconfirmed {
+				t.Errorf("startup() = %+v, want exit code 137, killed %v, unconfirmed %v", result, tt.wantKilled, tt.wantUnconfirmed)
+			}
+		})
+	}
+}
+
+func TestOOMCheckHasTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runtime := &fakeRuntime{inspectDelay: time.Hour}
+		start := time.Now()
+		if killed, unconfirmed := oomKilled(t.Context(), runtime, "container-id", 8080); killed || !unconfirmed {
+			t.Errorf("oomKilled() = %v, %v, want unconfirmed", killed, unconfirmed)
+		}
+		if elapsed := time.Since(start); elapsed != oomCheckTimeout {
+			t.Errorf("gave up after %v, want %v", elapsed, oomCheckTimeout)
+		}
+	})
 }
 
 func TestStartupInterrupted(t *testing.T) {

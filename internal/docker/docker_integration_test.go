@@ -151,6 +151,48 @@ func TestIntegrationStartup(t *testing.T) {
 	}
 }
 
+// oomRecorder는 상태를 조회하기 직전에 docker가 기록한 메모리 부족 여부를 따로 읽어 둔다.
+// 조회한 뒤에 읽으면 그사이 기록이 바뀌어 측정 결과와 다를 수 있다.
+type oomRecorder struct {
+	*recorder
+	reported string
+	err      error
+}
+
+func (r *oomRecorder) Inspect(ctx context.Context, id string, port int) (measure.State, error) {
+	r.reported, r.err = r.Client.run(ctx, r.Client.host, "container", "inspect", "--format", "{{.State.OOMKilled}}", id)
+	return r.recorder.Inspect(ctx, id, port)
+}
+
+func TestIntegrationOutOfMemory(t *testing.T) {
+	// 종료를 기다리는 도중에 메모리 제한을 넘도록 시작을 늦춘다.
+	image := buildSample(t, "SAMPLE_MODE=oom SAMPLE_START_DELAY=1s")
+	ctx, cancel := context.WithTimeout(t.Context(), integrationTimeout)
+	defer cancel()
+	runtime := &oomRecorder{recorder: &recorder{Client: New()}}
+
+	result, err := startup(ctx, runtime, measure.Config{
+		Image: image, Port: 8080, Path: "/ready", MaxWait: 30 * time.Second,
+		Limits: measure.Limits{MemoryBytes: measure.Limit{Specified: true, Value: 64 << 20}},
+	})
+	if err != nil {
+		t.Fatalf("startup() error = %v", err)
+	}
+	if result.Outcome != measure.Exited || result.ExitCode != 137 || result.OOMUnconfirmed {
+		t.Errorf("result = %+v, want exit code 137 and a confirmed state", result)
+	}
+	// docker가 메모리 부족을 기록하지 않는 경우도 있으므로 기록했을 때만 결과에 전달됐는지 확인한다.
+	switch {
+	case runtime.err != nil:
+		t.Errorf("read docker state: %v", runtime.err)
+	case runtime.reported == "true" && !result.OOMKilled:
+		t.Errorf("result = %+v, want the out-of-memory kill reported by docker", result)
+	case runtime.reported != "true":
+		t.Logf("docker reported OOMKilled=%s", runtime.reported)
+	}
+	runtime.assertRemoved(t)
+}
+
 // 별도의 docker 설정 디렉터리를 쓰므로 사용자의 컨텍스트를 바꾸지 않고, 주소에 연결하지도 않는다.
 func TestIntegrationEndpointSelection(t *testing.T) {
 	const (

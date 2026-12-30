@@ -27,6 +27,7 @@ func TestLoadConfig(t *testing.T) {
 		},
 		{name: "unready", env: map[string]string{envMode: modeUnready}, want: config{mode: modeUnready}},
 		{name: "exit after ready", env: map[string]string{envMode: modeExitAfterReady}, want: config{mode: modeExitAfterReady}},
+		{name: "out of memory", env: map[string]string{envMode: modeOOM}, want: config{mode: modeOOM}},
 		{name: "delay without unit", env: map[string]string{envStartDelay: "3"}, wantErr: true},
 		{name: "negative delay", env: map[string]string{envStartDelay: "-1s"}, wantErr: true},
 		{name: "unknown mode", env: map[string]string{envMode: "unknown"}, wantErr: true},

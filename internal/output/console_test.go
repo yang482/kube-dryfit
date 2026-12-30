@@ -241,6 +241,16 @@ func TestRunOutput(t *testing.T) {
 			want:   "run 1/3: app exited before becoming ready (exit code 7), last HTTP error: EOF\n",
 		},
 		{
+			name:   "killed for running out of memory",
+			result: measure.StartupResult{Outcome: measure.Exited, ExitCode: 137, OOMKilled: true, LastError: errors.New("EOF")},
+			want:   "run 1/3: app exited before becoming ready (exit code 137), docker reported an out-of-memory kill, last HTTP error: EOF\n",
+		},
+		{
+			name:   "memory check failed",
+			result: measure.StartupResult{Outcome: measure.Exited, ExitCode: 137, OOMUnconfirmed: true},
+			want:   "run 1/3: app exited before becoming ready (exit code 137), could not check whether it ran out of memory\n",
+		},
+		{
 			name:   "timed out",
 			result: measure.StartupResult{Outcome: measure.TimedOut, LastStatus: 503},
 			want:   "run 1/3: app did not become ready within the maximum wait, last HTTP status: 503\n",
@@ -392,7 +402,7 @@ func TestComparisonSkipped(t *testing.T) {
 func TestRoundOutput(t *testing.T) {
 	cfg := measure.Config{Concurrency: 4}
 	exitedLater, suspect := ready(2*time.Second), ready(3*time.Second)
-	exitedLater.ExitedAfterReady, exitedLater.ExitCode = true, 137
+	exitedLater.ExitedAfterReady, exitedLater.ExitCode, exitedLater.OOMKilled = true, 137, true
 	suspect.ReadyAfter = 10 * time.Second
 	timedOut := measure.StartupResult{Outcome: measure.TimedOut, LastStatus: 503}
 	exited := measure.StartupResult{Outcome: measure.Exited, ExitCode: 1}
@@ -412,7 +422,7 @@ func TestRoundOutput(t *testing.T) {
 			name: "mixed", round: groupOf(ready(2*time.Second), timedOut, exitedLater, exited),
 			want: "[4 concurrent] run 2/3: 2 of 4 ready, 2.000s to 2.000s (start gap 0.150s)\n" +
 				"  container 2: app did not become ready within the maximum wait, last HTTP status: 503\n" +
-				"  container 3: app became ready but was no longer running at the final check (exit code 137)\n" +
+				"  container 3: app became ready but was no longer running at the final check (exit code 137), docker reported an out-of-memory kill\n" +
 				"  container 4: app exited before becoming ready (exit code 1)\n",
 		},
 		{
@@ -486,10 +496,57 @@ func TestHeldOutputShowsCondition(t *testing.T) {
 	}
 	got := render(t, English, func(c *Console) { c.Held(measure.Config{Concurrency: 4}, holds) })
 	lines := strings.Split(strings.TrimSpace(got), "\n")
-	if len(lines) != 4 || !strings.HasPrefix(lines[1], "  - [single] ") || strings.Contains(lines[1], "--max-wait") ||
+	if len(lines) != 4 || !strings.HasPrefix(lines[1], "  - [single] ") || !strings.Contains(lines[1], "longer --max-wait") ||
 		!strings.HasPrefix(lines[2], "  - [4 concurrent] ") || !strings.Contains(lines[2], "longer --max-wait") ||
 		!strings.HasPrefix(lines[3], "  - the cpu condition") {
 		t.Errorf("Held() =\n%s\nwant a condition on each measured reason", got)
+	}
+}
+
+func TestHeldOutputAdvice(t *testing.T) {
+	limited := reportOf().Config
+	unlimited := limited
+	unlimited.Limits.MemoryBytes.Value = 0
+	exited := func(evidence recommend.MemoryEvidence) recommend.Hold {
+		return recommend.Hold{Reason: recommend.AppExited, Concurrency: 1, Memory: evidence}
+	}
+	tests := []struct {
+		name string
+		cfg  measure.Config
+		hold recommend.Hold
+		want map[Language]string
+	}{
+		{name: "reported", cfg: limited, hold: exited(recommend.OOMReported), want: map[Language]string{
+			English: "check the port, path, and dependent services; docker reported that it was killed for running out of memory, so check the memory settings of the container and the available memory of the docker host; also check that --memory 768Mi is enough",
+			Korean:  "포트, 경로, 의존 서비스를 점검하세요. Docker가 메모리 부족에 따른 종료를 보고했습니다. 컨테이너의 메모리 설정과 장비의 가용 메모리를 확인하세요. 지정한 --memory 값 768Mi도 충분한지 확인하세요",
+		}},
+		{name: "reported without a limit", cfg: unlimited, hold: exited(recommend.OOMReported), want: map[Language]string{
+			English: "the available memory of the docker host",
+			Korean:  "장비의 가용 메모리를 확인하세요",
+		}},
+		{name: "exit code only", cfg: unlimited, hold: exited(recommend.ExitedWith137), want: map[Language]string{
+			English: "the app exited with code 137, so check whether it ran out of memory or was killed from outside",
+			Korean:  "앱이 코드 137로 종료됐습니다. 메모리 부족이나 외부 강제 종료가 있었는지 확인하세요",
+		}},
+		{name: "no evidence", cfg: limited, hold: exited(""), want: map[Language]string{
+			English: "check the port, path, and dependent services",
+			Korean:  "포트, 경로, 의존 서비스를 점검하세요",
+		}},
+		{name: "timed out", cfg: limited, hold: recommend.Hold{Reason: recommend.AppTimedOut, Concurrency: 1}, want: map[Language]string{
+			English: "only HTTP GET checks are supported; check the port, path, and dependent services, and if the app starts slowly, measure again with a longer --max-wait",
+			Korean:  "HTTP GET 검사만 지원합니다. 포트, 경로, 의존 서비스를 점검하고, 시작이 느린 앱이면 --max-wait를 늘려 다시 측정하세요",
+		}},
+	}
+
+	for _, tt := range tests {
+		for language, want := range tt.want {
+			t.Run(tt.name+"/"+string(language), func(t *testing.T) {
+				got := render(t, language, func(c *Console) { c.Held(tt.cfg, []recommend.Hold{tt.hold}) })
+				if !strings.HasSuffix(got, want+"\n") {
+					t.Errorf("Held() =\n%s\nwant to end with %q", got, want)
+				}
+			})
+		}
 	}
 }
 

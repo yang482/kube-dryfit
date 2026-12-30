@@ -33,7 +33,7 @@ const (
 
 	// 전체 조회 결과에는 환경 변수 값이 있으므로 필요한 필드만 받는다.
 	inspectFormat = `{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Config.Labels}},` +
-		`"state":{"running":{{json .State.Running}},"exitCode":{{json .State.ExitCode}},"startedAt":{{json .State.StartedAt}}},` +
+		`"state":{"running":{{json .State.Running}},"exitCode":{{json .State.ExitCode}},"oomKilled":{{json .State.OOMKilled}},"startedAt":{{json .State.StartedAt}}},` +
 		`"limits":{"nanoCpu":{{json .HostConfig.NanoCpus}},"memory":{{json .HostConfig.Memory}},"memorySwap":{{json .HostConfig.MemorySwap}}},` +
 		`"ports":{{json .NetworkSettings.Ports}}}`
 )
@@ -360,6 +360,7 @@ type container struct {
 	State  struct {
 		Running   bool      `json:"running"`
 		ExitCode  int       `json:"exitCode"`
+		OOMKilled bool      `json:"oomKilled"`
 		StartedAt time.Time `json:"startedAt"`
 	} `json:"state"`
 	Limits struct {
@@ -393,6 +394,7 @@ func (c *Client) Inspect(ctx context.Context, id string, port int) (measure.Stat
 	state := measure.State{
 		Running:   found.State.Running,
 		ExitCode:  found.State.ExitCode,
+		OOMKilled: found.State.OOMKilled,
 		StartedAt: found.State.StartedAt,
 		Limits: measure.AppliedLimits{
 			NanoCPU:         found.Limits.NanoCPU,
