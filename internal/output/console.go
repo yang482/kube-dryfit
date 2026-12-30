@@ -4,6 +4,7 @@ package output
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -283,31 +284,35 @@ func (c *Console) Recommendation(cfg measure.Config, probe recommend.StartupProb
 }
 
 // Held는 추천을 보류한 이유를 표시한다. 편차가 이유이면 판정에 쓴 값도 함께 표시한다.
+// 사유는 한 줄로 쓰고 근거와 확인할 내용은 그 아래에 한 줄씩 들여 쓴다.
 func (c *Console) Held(cfg measure.Config, holds []recommend.Hold) {
 	fmt.Fprintln(c.stdout)
 	c.result(held)
 	for _, hold := range holds {
-		text := c.label(cfg, hold.Concurrency) + c.reason(hold)
-		text += c.memoryAdvice(cfg, hold.Memory)
-		fmt.Fprintf(c.stdout, "  - %s\n", text)
+		lines := strings.Split(c.reason(hold), "\n")
+		// 메모리 부족을 의심할 근거가 있으면 다른 점검보다 먼저 알린다.
+		lines = slices.Insert(lines, 1, c.memoryAdvice(cfg, hold.Memory)...)
+		fmt.Fprintf(c.stdout, "  - %s%s\n", c.label(cfg, hold.Concurrency), lines[0])
+		for _, line := range lines[1:] {
+			fmt.Fprintf(c.stdout, "      %s\n", line)
+		}
 	}
 }
 
-// memoryAdvice는 메모리 부족을 의심할 근거가 있을 때 덧붙일 안내다.
-func (c *Console) memoryAdvice(cfg measure.Config, evidence recommend.MemoryEvidence) string {
-	var advice string
+// memoryAdvice는 메모리 부족을 의심할 근거와 확인할 내용이다. 근거가 없으면 비어 있다.
+func (c *Console) memoryAdvice(cfg measure.Config, evidence recommend.MemoryEvidence) []string {
+	var limit string
+	if cfg.Limits.MemoryBytes.Value != 0 {
+		limit = c.text(memoryLimitNote, c.memory(cfg.Limits.MemoryBytes))
+	}
 	switch evidence {
 	case recommend.OOMReported:
-		advice = c.text(adviseOOM)
+		return strings.Split(c.text(adviseOOM, limit), "\n")
 	case recommend.ExitedWith137:
-		advice = c.text(advise137)
+		return strings.Split(c.text(advise137, limit), "\n")
 	default:
-		return ""
+		return nil
 	}
-	if limit := cfg.Limits.MemoryBytes; limit.Value != 0 {
-		advice += c.text(adviseMemoryLimit, c.memory(limit))
-	}
-	return advice
 }
 
 func (c *Console) reason(hold recommend.Hold) string {

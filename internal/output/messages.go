@@ -62,7 +62,7 @@ const (
 	held
 	adviseOOM
 	advise137
-	adviseMemoryLimit
+	memoryLimitNote
 	keptContainer
 	interrupted
 	errorLine
@@ -72,6 +72,7 @@ const (
 
 type catalog struct {
 	text map[key]string
+	// reasons의 첫 줄은 사유이고, 나머지 줄은 근거와 확인할 내용이다.
 	// reasons의 {이름}은 표시할 때 추천 패키지의 기준과 측정값으로 바뀐다.
 	reasons map[recommend.Reason]string
 }
@@ -104,9 +105,9 @@ var catalogs = map[Language]catalog{
 			sourceEqual:        "slowest %[2]s (same for single and %[1]d concurrent starts)",
 			oomReported:        ", docker reported an out-of-memory kill",
 			oomUnconfirmed:     ", could not check whether it ran out of memory",
-			adviseOOM:          "; docker reported that it was killed for running out of memory, so check the memory settings of the container and the available memory of the docker host",
-			advise137:          "; the app exited with code 137, so check whether it ran out of memory or was killed from outside",
-			adviseMemoryLimit:  "; also check that --memory %s is enough",
+			adviseOOM:          "docker reported an out-of-memory kill\ncheck the memory settings of the container%s and the available memory of the docker host",
+			advise137:          "the exit code is 137\ncheck whether the app ran out of memory%s or was killed from outside",
+			memoryLimitNote:    " (--memory %s)",
 			measuring:          "measuring %s (runs %d, max wait %s per run)",
 			runLine:            "run %d/%d: %s",
 			runReady:           "ready after %s (HTTP %d, host elapsed %s)",
@@ -143,17 +144,17 @@ var catalogs = map[Language]catalog{
 			checkContainer:     "check whether the container remains or is still running:",
 		},
 		reasons: map[recommend.Reason]string{
-			recommend.AppExited:          "the app exited before becoming ready; check the port, path, and dependent services",
-			recommend.AppTimedOut:        "the app did not become ready within the maximum wait; only HTTP GET checks are supported; check the port, path, and dependent services, and if the app starts slowly, measure again with a longer --max-wait",
-			recommend.ExitedAfterReady:   "the app became ready but was no longer running at the final check; check memory and the connection limits of dependent services",
-			recommend.StartedApart:       "a container became ready before the last one had started, so the starts did not overlap; check the load on the docker host and measure again",
-			recommend.Redirected:         "the path returned a redirect; check whether it leads elsewhere, such as a login page",
-			recommend.CPUNotSpecified:    "the cpu condition is unknown; set --cpu to a limit or none",
-			recommend.MemoryNotSpecified: "the memory condition is unknown; set --memory to a limit or none",
-			recommend.TooFewReadyRuns:    "fewer than {minReadyRuns} runs became ready; measure at least {minReadyRuns} runs",
-			recommend.LargeSpread:        "startup times vary too much: {fastest} to {slowest}, difference {difference}, ratio {ratio} (held at {heldDifference} or more and {heldRatio} times or more); compare the first run with later runs and check for resource contention",
-			recommend.LimitMismatch:      "docker settings did not match the requested limits; check the environment and measure again",
-			recommend.ClockSuspect:       "container and host clocks may differ; check time synchronization and measure again",
+			recommend.AppExited:          "the app exited before becoming ready\ncheck the port, path, and dependent services",
+			recommend.AppTimedOut:        "the app did not become ready within the maximum wait\ncheck the port, path, and dependent services; only HTTP GET checks are supported\nif the app starts slowly, measure again with a longer --max-wait",
+			recommend.ExitedAfterReady:   "the app became ready but was no longer running at the final check\ncheck memory and the connection limits of dependent services",
+			recommend.StartedApart:       "a container became ready before the last one had started, so the starts did not overlap\ncheck the load on the docker host and measure again",
+			recommend.Redirected:         "the path returned a redirect\ncheck whether it leads elsewhere, such as a login page",
+			recommend.CPUNotSpecified:    "the cpu condition is unknown\nset --cpu to a limit or none",
+			recommend.MemoryNotSpecified: "the memory condition is unknown\nset --memory to a limit or none",
+			recommend.TooFewReadyRuns:    "fewer than {minReadyRuns} runs became ready\nmeasure at least {minReadyRuns} runs",
+			recommend.LargeSpread:        "startup times vary too much: {fastest} to {slowest}\ndifference {difference}, ratio {ratio} (held at {heldDifference} or more and {heldRatio} times or more)\ncompare the first run with later runs and check for resource contention",
+			recommend.LimitMismatch:      "docker settings did not match the requested limits\ncheck the environment and measure again",
+			recommend.ClockSuspect:       "container and host clocks may differ\ncheck time synchronization and measure again",
 		},
 	},
 	Korean: {
@@ -181,11 +182,11 @@ var catalogs = map[Language]catalog{
 			sourceConcurrent:   "%d개 동시 시작 최댓값 %s",
 			sourceSingleSlower: "단독 실행 최댓값 %[2]s (%[1]d개 동시 시작보다 느림)",
 			sourceEqual:        "최댓값 %[2]s (단독과 %[1]d개 동시 시작이 같음)",
-			oomReported:        ", Docker가 메모리 부족에 따른 종료를 보고함",
+			oomReported:        ", Docker가 메모리 부족을 보고함",
 			oomUnconfirmed:     ", 메모리 부족 여부는 확인하지 못함",
-			adviseOOM:          ". Docker가 메모리 부족에 따른 종료를 보고했습니다. 컨테이너의 메모리 설정과 장비의 가용 메모리를 확인하세요",
-			advise137:          ". 앱이 코드 137로 종료됐습니다. 메모리 부족이나 외부 강제 종료가 있었는지 확인하세요",
-			adviseMemoryLimit:  ". 지정한 --memory 값 %s도 충분한지 확인하세요",
+			adviseOOM:          "Docker가 메모리 부족에 따른 종료를 보고했습니다\n컨테이너의 메모리 설정%s과 장비의 가용 메모리를 확인하세요",
+			advise137:          "종료 코드가 137입니다\n메모리 부족%s이나 외부 강제 종료가 있었는지 확인하세요",
+			memoryLimitNote:    "(--memory %s)",
 			measuring:          "%s 측정 중 (%d회, 회차마다 최대 %s 대기)",
 			runLine:            "%d/%d회: %s",
 			runReady:           "%s 만에 준비됨 (HTTP %d, 호스트 기준 %s)",
@@ -222,17 +223,17 @@ var catalogs = map[Language]catalog{
 			checkContainer:     "컨테이너가 남아 있거나 실행 중인지 확인하세요:",
 		},
 		reasons: map[recommend.Reason]string{
-			recommend.AppExited:          "앱이 준비되기 전에 종료됐습니다. 포트, 경로, 의존 서비스를 점검하세요",
-			recommend.AppTimedOut:        "앱이 최대 대기 시간 안에 준비되지 않았습니다. HTTP GET 검사만 지원합니다. 포트, 경로, 의존 서비스를 점검하고, 시작이 느린 앱이면 --max-wait를 늘려 다시 측정하세요",
-			recommend.ExitedAfterReady:   "앱이 준비됐지만 마지막 상태 확인 때는 종료돼 있었습니다. 메모리와 의존 서비스의 연결 수 제한을 확인하세요",
-			recommend.StartedApart:       "마지막 컨테이너가 시작하기 전에 먼저 준비된 컨테이너가 있어 시작이 겹치지 않았습니다. Docker 장비의 부하를 확인한 뒤 다시 측정하세요",
-			recommend.Redirected:         "경로가 리다이렉트를 반환했습니다. 로그인 등 다른 경로로 이동하는지 확인하세요",
-			recommend.CPUNotSpecified:    "CPU 조건을 알 수 없습니다. --cpu에 제한값이나 none을 지정하세요",
-			recommend.MemoryNotSpecified: "메모리 조건을 알 수 없습니다. --memory에 제한값이나 none을 지정하세요",
-			recommend.TooFewReadyRuns:    "준비에 성공한 회차가 {minReadyRuns}회보다 적습니다. {minReadyRuns}회 이상 측정하세요",
-			recommend.LargeSpread:        "준비 시간의 편차가 큽니다. {fastest}~{slowest}, 차이 {difference}, 비율 {ratio}배 (차이 {heldDifference} 이상이면서 {heldRatio}배 이상이면 보류). 첫 실행과 이후 실행을 비교하고 자원 경합을 확인하세요",
-			recommend.LimitMismatch:      "Docker 설정이 요청한 자원 제한과 다릅니다. 실행 환경을 확인한 뒤 다시 측정하세요",
-			recommend.ClockSuspect:       "컨테이너와 호스트의 시계가 어긋난 것으로 보입니다. 시각 동기화를 확인한 뒤 다시 측정하세요",
+			recommend.AppExited:          "앱이 준비되기 전에 종료됐습니다\n포트, 경로, 의존 서비스를 점검하세요",
+			recommend.AppTimedOut:        "앱이 최대 대기 시간 안에 준비되지 않았습니다\n포트, 경로, 의존 서비스를 점검하세요. HTTP GET 검사만 지원합니다\n시작이 느린 앱이면 --max-wait를 늘려 다시 측정하세요",
+			recommend.ExitedAfterReady:   "앱이 준비됐지만 마지막 상태 확인 때는 종료돼 있었습니다\n메모리와 의존 서비스의 연결 수 제한을 확인하세요",
+			recommend.StartedApart:       "마지막 컨테이너가 시작하기 전에 먼저 준비된 컨테이너가 있어 시작이 겹치지 않았습니다\nDocker 장비의 부하를 확인한 뒤 다시 측정하세요",
+			recommend.Redirected:         "경로가 리다이렉트를 반환했습니다\n로그인 등 다른 경로로 이동하는지 확인하세요",
+			recommend.CPUNotSpecified:    "CPU 조건을 알 수 없습니다\n--cpu에 제한값이나 none을 지정하세요",
+			recommend.MemoryNotSpecified: "메모리 조건을 알 수 없습니다\n--memory에 제한값이나 none을 지정하세요",
+			recommend.TooFewReadyRuns:    "준비에 성공한 회차가 {minReadyRuns}회보다 적습니다\n{minReadyRuns}회 이상 측정하세요",
+			recommend.LargeSpread:        "준비 시간의 편차가 큽니다: {fastest}~{slowest}\n차이 {difference}, 비율 {ratio}배 (차이 {heldDifference} 이상이면서 {heldRatio}배 이상이면 보류)\n첫 실행과 이후 실행을 비교하고 자원 경합을 확인하세요",
+			recommend.LimitMismatch:      "Docker 설정이 요청한 자원 제한과 다릅니다\n실행 환경을 확인한 뒤 다시 측정하세요",
+			recommend.ClockSuspect:       "컨테이너와 호스트의 시계가 어긋난 것으로 보입니다\n시각 동기화를 확인한 뒤 다시 측정하세요",
 		},
 	},
 }

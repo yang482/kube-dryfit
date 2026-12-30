@@ -175,8 +175,8 @@ func TestHeldOutput(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"fewer than 3 runs became ready; measure at least 3 runs",
-		"5.000s to 12.500s, difference 7.500s, ratio 2.50 (held at 5.000s or more and 2 times or more)",
+		"fewer than 3 runs became ready\n      measure at least 3 runs",
+		"5.000s to 12.500s\n      difference 7.500s, ratio 2.50 (held at 5.000s or more and 2 times or more)",
 	} {
 		if !strings.Contains(english, want) {
 			t.Errorf("held output = %q, want %q", english, want)
@@ -494,56 +494,71 @@ func TestHeldOutputShowsCondition(t *testing.T) {
 	holds := []recommend.Hold{
 		{Reason: recommend.AppTimedOut, Concurrency: 1}, {Reason: recommend.AppTimedOut, Concurrency: 4}, {Reason: recommend.CPUNotSpecified},
 	}
-	got := render(t, English, func(c *Console) { c.Held(measure.Config{Concurrency: 4}, holds) })
-	lines := strings.Split(strings.TrimSpace(got), "\n")
-	if len(lines) != 4 || !strings.HasPrefix(lines[1], "  - [single] ") || !strings.Contains(lines[1], "longer --max-wait") ||
-		!strings.HasPrefix(lines[2], "  - [4 concurrent] ") || !strings.Contains(lines[2], "longer --max-wait") ||
-		!strings.HasPrefix(lines[3], "  - the cpu condition") {
-		t.Errorf("Held() =\n%s\nwant a condition on each measured reason", got)
+	const want = `
+no startupProbe recommendation:
+  - [single] the app did not become ready within the maximum wait
+      check the port, path, and dependent services; only HTTP GET checks are supported
+      if the app starts slowly, measure again with a longer --max-wait
+  - [4 concurrent] the app did not become ready within the maximum wait
+      check the port, path, and dependent services; only HTTP GET checks are supported
+      if the app starts slowly, measure again with a longer --max-wait
+  - the cpu condition is unknown
+      set --cpu to a limit or none
+`
+	if got := render(t, English, func(c *Console) { c.Held(measure.Config{Concurrency: 4}, holds) }); got != want {
+		t.Errorf("Held() =\n%s\nwant\n%s", got, want)
 	}
 }
 
-func TestHeldOutputAdvice(t *testing.T) {
+// 메모리 안내는 사유 바로 아래에, 다른 점검보다 먼저 표시한다.
+func TestHeldOutputMemoryAdvice(t *testing.T) {
 	limited := reportOf().Config
 	unlimited := limited
 	unlimited.Limits.MemoryBytes.Value = 0
-	exited := func(evidence recommend.MemoryEvidence) recommend.Hold {
-		return recommend.Hold{Reason: recommend.AppExited, Concurrency: 1, Memory: evidence}
-	}
 	tests := []struct {
-		name string
-		cfg  measure.Config
-		hold recommend.Hold
-		want map[Language]string
+		name     string
+		cfg      measure.Config
+		evidence recommend.MemoryEvidence
+		want     map[Language]string
 	}{
-		{name: "reported", cfg: limited, hold: exited(recommend.OOMReported), want: map[Language]string{
-			English: "check the port, path, and dependent services; docker reported that it was killed for running out of memory, so check the memory settings of the container and the available memory of the docker host; also check that --memory 768Mi is enough",
-			Korean:  "포트, 경로, 의존 서비스를 점검하세요. Docker가 메모리 부족에 따른 종료를 보고했습니다. 컨테이너의 메모리 설정과 장비의 가용 메모리를 확인하세요. 지정한 --memory 값 768Mi도 충분한지 확인하세요",
+		{name: "reported", cfg: limited, evidence: recommend.OOMReported, want: map[Language]string{
+			English: `
+      docker reported an out-of-memory kill
+      check the memory settings of the container (--memory 768Mi) and the available memory of the docker host`,
+			Korean: `
+      Docker가 메모리 부족에 따른 종료를 보고했습니다
+      컨테이너의 메모리 설정(--memory 768Mi)과 장비의 가용 메모리를 확인하세요`,
 		}},
-		{name: "reported without a limit", cfg: unlimited, hold: exited(recommend.OOMReported), want: map[Language]string{
-			English: "the available memory of the docker host",
-			Korean:  "장비의 가용 메모리를 확인하세요",
+		{name: "reported without a limit", cfg: unlimited, evidence: recommend.OOMReported, want: map[Language]string{
+			English: `
+      docker reported an out-of-memory kill
+      check the memory settings of the container and the available memory of the docker host`,
+			Korean: `
+      Docker가 메모리 부족에 따른 종료를 보고했습니다
+      컨테이너의 메모리 설정과 장비의 가용 메모리를 확인하세요`,
 		}},
-		{name: "exit code only", cfg: unlimited, hold: exited(recommend.ExitedWith137), want: map[Language]string{
-			English: "the app exited with code 137, so check whether it ran out of memory or was killed from outside",
-			Korean:  "앱이 코드 137로 종료됐습니다. 메모리 부족이나 외부 강제 종료가 있었는지 확인하세요",
+		{name: "exit code only", cfg: limited, evidence: recommend.ExitedWith137, want: map[Language]string{
+			English: `
+      the exit code is 137
+      check whether the app ran out of memory (--memory 768Mi) or was killed from outside`,
+			Korean: `
+      종료 코드가 137입니다
+      메모리 부족(--memory 768Mi)이나 외부 강제 종료가 있었는지 확인하세요`,
 		}},
-		{name: "no evidence", cfg: limited, hold: exited(""), want: map[Language]string{
-			English: "check the port, path, and dependent services",
-			Korean:  "포트, 경로, 의존 서비스를 점검하세요",
-		}},
-		{name: "timed out", cfg: limited, hold: recommend.Hold{Reason: recommend.AppTimedOut, Concurrency: 1}, want: map[Language]string{
-			English: "only HTTP GET checks are supported; check the port, path, and dependent services, and if the app starts slowly, measure again with a longer --max-wait",
-			Korean:  "HTTP GET 검사만 지원합니다. 포트, 경로, 의존 서비스를 점검하고, 시작이 느린 앱이면 --max-wait를 늘려 다시 측정하세요",
-		}},
+		{name: "no evidence", cfg: limited, want: map[Language]string{English: "", Korean: ""}},
+	}
+	frame := map[Language][2]string{
+		English: {"\nno startupProbe recommendation:\n  - the app exited before becoming ready", "\n      check the port, path, and dependent services\n"},
+		Korean:  {"\nstartupProbe 추천을 보류합니다:\n  - 앱이 준비되기 전에 종료됐습니다", "\n      포트, 경로, 의존 서비스를 점검하세요\n"},
 	}
 
 	for _, tt := range tests {
-		for language, want := range tt.want {
+		for language, advice := range tt.want {
 			t.Run(tt.name+"/"+string(language), func(t *testing.T) {
-				got := render(t, language, func(c *Console) { c.Held(tt.cfg, []recommend.Hold{tt.hold}) })
-				if !strings.HasSuffix(got, want+"\n") {
-					t.Errorf("Held() =\n%s\nwant to end with %q", got, want)
+				holds := []recommend.Hold{{Reason: recommend.AppExited, Concurrency: 1, Memory: tt.evidence}}
+				want := frame[language][0] + advice + frame[language][1]
+				if got := render(t, language, func(c *Console) { c.Held(tt.cfg, holds) }); got != want {
+					t.Errorf("Held() =\n%s\nwant\n%s", got, want)
 				}
 			})
 		}
