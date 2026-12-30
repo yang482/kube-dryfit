@@ -33,33 +33,34 @@ docker build -t sample-app:local testdata/sample-app
 go run ./cmd/kube-dryfit measure --image sample-app:local --port 8080 --path /ready --cpu 500m --memory 64Mi
 ```
 
-This is the output from a run on a Mac. The starting message and warnings go to standard error separately.
+This is the output from a run on a Mac. The starting message and warnings about the environment go to standard error separately.
 
 ```text
-run 1/3: ready after 0.081s (HTTP 200, host elapsed 0.098s)
-run 2/3: ready after 0.071s (HTTP 200, host elapsed 0.086s)
-run 3/3: ready after 0.074s (HTTP 200, host elapsed 0.090s)
-image: sample-app:local (sha256:5e142a9157c8c32397192fb077d46a4e2c9fb298b6df252b37c608022f9c0d8b, linux/arm64)
+run 1/3: ready after 0.078s (HTTP 200, host elapsed 0.094s)
+run 2/3: ready after 0.070s (HTTP 200, host elapsed 0.095s)
+run 3/3: ready after 0.086s (HTTP 200, host elapsed 0.103s)
+image: sample-app:local (sha256:536c9986c113848e34e9bbf1d828367f752ce022c3489c67e6bb09f7eea39262, linux/arm64)
 environment: Docker 29.10.2 on linux/arm64, CPUs 10, memory 3.8GiB
 requested limits: cpu 500m, memory 64Mi
 runs: 3 requested, 3 completed, 3 ready, 0 failed
-startup time: min 0.071s, median 0.074s, max 0.081s (samples: 3)
+startup time: min 0.070s, median 0.078s, max 0.086s (samples: 3)
 
 startupProbe recommendation: Single-instance measurement; concurrent startup not verified
-basis: slowest run 0.081s; max(0.081s x 2, 30.000s) = 30.000s; rounded up to 5s x 6 = 30s
+basis: slowest run 0.086s; max(0.086s x 2, 30.000s) = 30.000s; rounded up to 1s x 30 = 30s
+note: these runs may have missed an occasional slow start; more --runs make it easier to find
 
 # Single-instance measurement; concurrent startup not verified
-# CPU 500m, memory 64Mi, slowest single-instance run 0.081s
+# CPU 500m, memory 64Mi, slowest single-instance run 0.086s
 startupProbe:
   httpGet:
     path: /ready
     port: 8080
-  periodSeconds: 5
+  periodSeconds: 1
   timeoutSeconds: 1
-  failureThreshold: 6
+  failureThreshold: 30
 ```
 
-The recommendation waits twice as long as the slowest run, and never less than 30 seconds. Add the YAML to the matching container under `spec.template.spec.containers[]` in your Deployment.
+The recommendation waits twice as long as the slowest run, and never less than 30 seconds. It probes every second if the slowest run is under 5 seconds, and every 5 seconds otherwise. Add the YAML to the matching container under `spec.template.spec.containers[]` in your Deployment.
 
 ## Measure your own app
 
@@ -111,7 +112,7 @@ The server needs the following. Go does not have to be installed.
   --cpu 500m --memory 768Mi --env-file test.env --network my-test-network
 ```
 
-Each run uses a new container, and containers used for the measurement are removed automatically. A recommendation requires `--cpu`, `--memory`, and at least 3 runs. If the app does not become ready or the results vary too much, you get the reasons instead of the YAML.
+Each run uses a new container. Two seconds after all results are in, the tool checks that apps that became ready are still running. Containers used for the measurement are removed automatically. A recommendation requires `--cpu`, `--memory`, and at least 3 runs. If the app does not become ready, exits soon after becoming ready, or the results vary too much, you get the reasons instead of the YAML.
 
 ### 3. Compare with starting together
 
@@ -124,6 +125,8 @@ Containers can start more slowly when several start together, for example after 
 ```
 
 If every run completes, this creates 15 containers in total: 3 for the single runs and 12 for the concurrent runs. At most 4 run at the same time.
+
+For concurrent runs, the slowest time to ready in each run is compared, and the recommendation is withheld if it varies too much from run to run. If containers within the same run differ widely, a warning is shown. If something in startup runs one container at a time, such as a database lock, starting more together can take longer, so measure with the number you expect to start together when you deploy.
 
 If the measuring machine has more CPUs than the target node, the slowdown from starting together may appear smaller than it really is. Compare the CPU count and resource limits shown in the output with your deployment environment.
 
@@ -142,7 +145,7 @@ Set `--path` to an endpoint that returns a success response only when the app ha
 | `--runs` | `3` | Number of runs, from 1 to 100 |
 | `--concurrency` | `1` | Containers to start together, from 1 to 10; with 2 or more, measures `--runs` single runs, then `--runs` runs started together, and bases the recommendation on the slower condition |
 | `--max-wait` | `120s` | Maximum time to wait for the app to become ready, counted separately for each container after its start command completes |
-| `--keep-failed` | Off | Stop measuring after the first run where an app does not become ready or, in a concurrent run, exits after becoming ready; only the lowest-numbered failed container is kept, in a stopped state, and it can contain environment variables and logs |
+| `--keep-failed` | Off | Stop measuring after the first run where an app does not become ready or exits after becoming ready; only the lowest-numbered failed container is kept, in a stopped state, and it can contain environment variables and logs |
 | `--lang` | `en` | Language for results and guidance: `en` or `ko` |
 
 | Exit code | Meaning |
@@ -172,7 +175,15 @@ The real app was a single Spring Boot app. A small Next.js test app was also mea
 - Only Linux container images and HTTP GET checks are supported. The image's default command is used; overriding `command` or `args` and mounting configuration files are not supported.
 - Concurrent comparisons use a single image. Different apps starting together are not measured.
 - Only `startupProbe` is recommended, not `readinessProbe`, `livenessProbe`, or resource limits.
+- Apps that exit after the final status check are not detected.
 - The longer the wait, the later you find out that an app failed to start.
+
+## Recent changes
+
+- **v0.2.0** — Recommends probing every second for apps that become ready in under 5 seconds. The spread of concurrent runs is judged by comparing the slowest container of each run, so apps that become ready one after another also get a recommendation if that time is consistent. Withholds the recommendation for apps that exit soon after becoming ready.
+- **v0.1.1** — Improved the guidance for running out of memory and for timeouts.
+
+See [Releases](https://github.com/yang482/kube-dryfit/releases) for details.
 
 ## Documentation
 
